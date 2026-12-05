@@ -444,7 +444,7 @@ namespace LeXtudio.Metadata.Mutable
             }
             
             // Write constant if present
-            if (field.Constant != null)
+            if (field.Constant != null || (field.Attributes & FieldAttributes.HasDefault) != 0)
             {
                 _metadata.AddConstant(handle, field.Constant);
             }
@@ -499,7 +499,7 @@ namespace LeXtudio.Metadata.Mutable
 
                 _parameterHandles[param] = paramHandle;
                 
-                if (param.DefaultValue != null)
+                if (param.DefaultValue != null || (param.Attributes & ParameterAttributes.HasDefault) != 0)
                 {
                     _metadata.AddConstant(paramHandle, param.DefaultValue);
                 }
