@@ -31,6 +31,7 @@ namespace LeXtudio.Metadata.Mutable
         private MetadataReaderProvider _pdbProvider;
         private MetadataReader _pdbReader;
         private Dictionary<DocumentHandle, MutableDocument> _documentCache;
+        private NativePdbReader _nativePdb;
 
         // Handle caches
         private Dictionary<TypeDefinitionHandle, MutableTypeDefinition> _typeDefCache;
@@ -152,6 +153,10 @@ namespace LeXtudio.Metadata.Mutable
                     _pdbReader = provider.GetMetadataReader();
                     _documentCache = new Dictionary<DocumentHandle, MutableDocument>();
                 }
+                else
+                {
+                    OpenNativeSymbols();
+                }
             }
             catch (Exception ex) when (ex is BadImageFormatException || ex is IOException || ex is InvalidOperationException || ex is UnauthorizedAccessException)
             {
@@ -159,8 +164,39 @@ namespace LeXtudio.Metadata.Mutable
             }
         }
 
+        /// <summary>
+        /// Falls back to a native (Windows) PDB next to the image. Native PDBs are only read; output is always portable.
+        /// </summary>
+        private void OpenNativeSymbols()
+        {
+            string path = null;
+            var directory = Path.GetDirectoryName(Path.GetFullPath(_fileName)) ?? string.Empty;
+            foreach (var entry in _peReader.ReadDebugDirectory())
+            {
+                if (entry.Type != DebugDirectoryEntryType.CodeView)
+                {
+                    continue;
+                }
+
+                var candidate = Path.Combine(directory, Path.GetFileName(_peReader.ReadCodeViewDebugDirectoryData(entry).Path));
+                if (File.Exists(candidate))
+                {
+                    path = candidate;
+                    break;
+                }
+            }
+
+            path ??= Path.ChangeExtension(_fileName, "pdb");
+            if (File.Exists(path) && NativePdbReader.IsNativePdb(path))
+            {
+                _nativePdb = NativePdbReader.TryOpen(path, _metadataReader);
+            }
+        }
+
         private void CloseSymbols()
         {
+            _nativePdb?.Dispose();
+            _nativePdb = null;
             _pdbReader = null;
             _documentCache = null;
             _pdbProvider?.Dispose();
@@ -196,7 +232,7 @@ namespace LeXtudio.Metadata.Mutable
         /// </summary>
         private void ReadDebugInformation(MutableMethodBody body, MethodDefinitionHandle handle)
         {
-            if (_pdbReader == null || body.Instructions.Count == 0)
+            if ((_pdbReader == null && _nativePdb == null) || body.Instructions.Count == 0)
             {
                 return;
             }
@@ -209,6 +245,12 @@ namespace LeXtudio.Metadata.Mutable
 
             var last = body.Instructions[body.Instructions.Count - 1];
             int ilLength = last.Offset + last.GetSize();
+
+            if (_nativePdb != null)
+            {
+                _nativePdb.ReadMethod(body, MetadataTokens.GetToken(handle), byOffset, ilLength);
+                return;
+            }
 
             var debugInfo = _pdbReader.GetMethodDebugInformation(handle.ToDebugInformationHandle());
             if (!debugInfo.SequencePointsBlob.IsNil)
@@ -917,7 +959,7 @@ namespace LeXtudio.Metadata.Mutable
             {
                 ReadDebugInformation(method.Body, methodHandle);
             }
-            catch (Exception ex) when (ex is BadImageFormatException || ex is InvalidOperationException)
+            catch (Exception ex) when (ex is BadImageFormatException || ex is InvalidOperationException || ex is System.Runtime.InteropServices.COMException)
             {
                 method.Body.SequencePoints.Clear();
                 method.Body.Scopes.Clear();
