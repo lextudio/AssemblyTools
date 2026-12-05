@@ -238,6 +238,15 @@ namespace LeXtudio.Metadata.Mutable
             if (index >= 0)
             {
                 Body.Instructions.Insert(index, instruction);
+
+                // Code inserted before a statement belongs to that statement.
+                foreach (var point in Body.SequencePoints)
+                {
+                    if (ReferenceEquals(point.Instruction, target))
+                    {
+                        point.Instruction = instruction;
+                    }
+                }
             }
         }
 
@@ -258,7 +267,14 @@ namespace LeXtudio.Metadata.Mutable
         /// </summary>
         public void Remove(MutableInstruction instruction)
         {
+            int removedIndex = Body.Instructions.IndexOf(instruction);
             Body.Instructions.Remove(instruction);
+
+            // Debug anchors move to the instruction that now occupies the removed slot.
+            if (removedIndex >= 0 && removedIndex < Body.Instructions.Count)
+            {
+                Body.ReplaceDebugAnchor(instruction, Body.Instructions[removedIndex]);
+            }
         }
 
         /// <summary>
@@ -271,7 +287,8 @@ namespace LeXtudio.Metadata.Mutable
             if (index >= 0)
             {
                 Body.Instructions[index] = newInstruction;
-                
+                Body.ReplaceDebugAnchor(oldInstruction, newInstruction);
+
                 // Update branch targets
                 foreach (var instr in Body.Instructions)
                 {

@@ -41,6 +41,41 @@ namespace LeXtudio.Metadata.Mutable
         public List<MutableExceptionHandler> ExceptionHandlers { get; }
 
         /// <summary>
+        /// Sequence points read from the PDB (empty when no symbols were read).
+        /// Anchored to instruction objects so they survive IL edits.
+        /// </summary>
+        public List<MutableSequencePoint> SequencePoints { get; } = new List<MutableSequencePoint>();
+
+        /// <summary>
+        /// Lexical scopes (with local variable names) read from the PDB.
+        /// </summary>
+        public List<MutableLocalScope> Scopes { get; } = new List<MutableLocalScope>();
+
+        /// <summary>
+        /// Moves debug anchors (sequence points and scope boundaries) from one instruction to another.
+        /// Call this when an instruction is replaced or removed so debug info follows the code.
+        /// </summary>
+        public void ReplaceDebugAnchor(MutableInstruction oldInstruction, MutableInstruction newInstruction)
+        {
+            if (oldInstruction == null || ReferenceEquals(oldInstruction, newInstruction))
+                return;
+
+            foreach (var point in SequencePoints)
+            {
+                if (ReferenceEquals(point.Instruction, oldInstruction))
+                    point.Instruction = newInstruction;
+            }
+
+            foreach (var scope in Scopes)
+            {
+                if (ReferenceEquals(scope.StartInstruction, oldInstruction))
+                    scope.StartInstruction = newInstruction;
+                if (ReferenceEquals(scope.EndInstruction, oldInstruction))
+                    scope.EndInstruction = newInstruction;
+            }
+        }
+
+        /// <summary>
         /// Maximum stack size. If not set, will be computed automatically.
         /// </summary>
         public int MaxStackSize { get; set; } = 8;

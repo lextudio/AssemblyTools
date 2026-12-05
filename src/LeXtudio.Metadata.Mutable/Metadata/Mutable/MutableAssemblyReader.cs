@@ -27,6 +27,11 @@ namespace LeXtudio.Metadata.Mutable
         private bool _readMethodBodies = true;
         private int _entryPointToken;
 
+        // Portable PDB state (only populated when ReadSymbols is requested and a PDB is found).
+        private MetadataReaderProvider _pdbProvider;
+        private MetadataReader _pdbReader;
+        private Dictionary<DocumentHandle, MutableDocument> _documentCache;
+
         // Handle caches
         private Dictionary<TypeDefinitionHandle, MutableTypeDefinition> _typeDefCache;
         private Dictionary<MethodDefinitionHandle, MutableMethodDefinition> _methodDefCache;
@@ -89,6 +94,11 @@ namespace LeXtudio.Metadata.Mutable
 
             InitializeCaches();
 
+            if (parameters?.ReadSymbols == true)
+            {
+                OpenSymbols();
+            }
+
             // Create assembly
             _assembly = ReadAssemblyDefinition();
 
@@ -114,7 +124,143 @@ namespace LeXtudio.Metadata.Mutable
             // Populate custom attributes once all definitions exist
             ReadCustomAttributes();
 
+            CloseSymbols();
+
             return _assembly;
+        }
+
+        /// <summary>
+        /// Opens the portable PDB associated with the image (embedded, or next to the file).
+        /// Native Windows PDBs are not supported; in that case no debug info is read.
+        /// </summary>
+        private void OpenSymbols()
+        {
+            if (string.IsNullOrEmpty(_fileName))
+            {
+                return;
+            }
+
+            try
+            {
+                if (_peReader.TryOpenAssociatedPortablePdb(
+                        _fileName,
+                        path => File.Exists(path) ? new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read) : null,
+                        out var provider,
+                        out _) && provider != null)
+                {
+                    _pdbProvider = provider;
+                    _pdbReader = provider.GetMetadataReader();
+                    _documentCache = new Dictionary<DocumentHandle, MutableDocument>();
+                }
+            }
+            catch (Exception ex) when (ex is BadImageFormatException || ex is IOException || ex is InvalidOperationException || ex is UnauthorizedAccessException)
+            {
+                LoggerService.Logger.LogDebug($"MutableAssemblyReader: could not open symbols for '{_fileName}': {ex.Message}");
+            }
+        }
+
+        private void CloseSymbols()
+        {
+            _pdbReader = null;
+            _documentCache = null;
+            _pdbProvider?.Dispose();
+            _pdbProvider = null;
+        }
+
+        private MutableDocument GetDocument(DocumentHandle handle)
+        {
+            if (handle.IsNil)
+            {
+                return null;
+            }
+
+            if (_documentCache.TryGetValue(handle, out var cached))
+            {
+                return cached;
+            }
+
+            var row = _pdbReader.GetDocument(handle);
+            var document = new MutableDocument(row.Name.IsNil ? string.Empty : _pdbReader.GetString(row.Name))
+            {
+                HashAlgorithm = row.HashAlgorithm.IsNil ? Guid.Empty : _pdbReader.GetGuid(row.HashAlgorithm),
+                Language = row.Language.IsNil ? Guid.Empty : _pdbReader.GetGuid(row.Language),
+                Hash = row.Hash.IsNil ? Array.Empty<byte>() : _pdbReader.GetBlobBytes(row.Hash)
+            };
+            _documentCache[handle] = document;
+            return document;
+        }
+
+        /// <summary>
+        /// Reads sequence points and lexical scopes for a method, anchoring them to the
+        /// instruction objects that were just read (offsets are still the original ones here).
+        /// </summary>
+        private void ReadDebugInformation(MutableMethodBody body, MethodDefinitionHandle handle)
+        {
+            if (_pdbReader == null || body.Instructions.Count == 0)
+            {
+                return;
+            }
+
+            var byOffset = new Dictionary<int, MutableInstruction>(body.Instructions.Count);
+            foreach (var instruction in body.Instructions)
+            {
+                byOffset[instruction.Offset] = instruction;
+            }
+
+            var last = body.Instructions[body.Instructions.Count - 1];
+            int ilLength = last.Offset + last.GetSize();
+
+            var debugInfo = _pdbReader.GetMethodDebugInformation(handle.ToDebugInformationHandle());
+            if (!debugInfo.SequencePointsBlob.IsNil)
+            {
+                foreach (var point in debugInfo.GetSequencePoints())
+                {
+                    if (!byOffset.TryGetValue(point.Offset, out var anchor))
+                    {
+                        continue;
+                    }
+
+                    body.SequencePoints.Add(new MutableSequencePoint
+                    {
+                        Instruction = anchor,
+                        Document = GetDocument(point.Document),
+                        IsHidden = point.IsHidden,
+                        StartLine = point.StartLine,
+                        StartColumn = point.StartColumn,
+                        EndLine = point.EndLine,
+                        EndColumn = point.EndColumn
+                    });
+                }
+            }
+
+            foreach (var scopeHandle in _pdbReader.GetLocalScopes(handle))
+            {
+                var row = _pdbReader.GetLocalScope(scopeHandle);
+                if (!byOffset.TryGetValue(row.StartOffset, out var start))
+                {
+                    continue;
+                }
+
+                byOffset.TryGetValue(row.EndOffset, out var end);
+                var scope = new MutableLocalScope
+                {
+                    StartInstruction = start,
+                    EndInstruction = row.EndOffset >= ilLength ? null : end
+                };
+
+                foreach (var variableHandle in row.GetLocalVariables())
+                {
+                    var variable = _pdbReader.GetLocalVariable(variableHandle);
+                    scope.Variables.Add(new MutableScopeVariable
+                    {
+                        Index = variable.Index,
+                        Name = _pdbReader.GetString(variable.Name),
+                        IsDebuggerHidden = (variable.Attributes & LocalVariableAttributes.DebuggerHidden) != 0
+                    });
+                }
+
+                body.Scopes.Add(scope);
+            }
         }
 
         private void InitializeCaches()
@@ -682,7 +828,7 @@ namespace LeXtudio.Metadata.Mutable
             {
                 try
                 {
-                    ReadMethodBody(method, rva);
+                    ReadMethodBody(method, rva, handle);
                 }
                 catch
                 {
@@ -694,7 +840,7 @@ namespace LeXtudio.Metadata.Mutable
             return method;
         }
 
-        private void ReadMethodBody(MutableMethodDefinition method, int rva)
+        private void ReadMethodBody(MutableMethodDefinition method, int rva, MethodDefinitionHandle methodHandle)
         {
             var body = _peReader.GetMethodBody(rva);
             method.Body = new MutableMethodBody(method)
@@ -764,6 +910,17 @@ namespace LeXtudio.Metadata.Mutable
                 }
 
                 method.Body.ExceptionHandlers.Add(handler);
+            }
+
+            // Read portable PDB debug info (sequence points, scopes) if symbols were requested.
+            try
+            {
+                ReadDebugInformation(method.Body, methodHandle);
+            }
+            catch (Exception ex) when (ex is BadImageFormatException || ex is InvalidOperationException)
+            {
+                method.Body.SequencePoints.Clear();
+                method.Body.Scopes.Clear();
             }
         }
 
@@ -2013,6 +2170,7 @@ namespace LeXtudio.Metadata.Mutable
         /// <inheritdoc/>
         public void Dispose()
         {
+            CloseSymbols();
             _peReader?.Dispose();
         }
     }

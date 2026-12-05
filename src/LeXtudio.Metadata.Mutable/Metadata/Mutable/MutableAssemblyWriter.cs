@@ -41,6 +41,8 @@ namespace LeXtudio.Metadata.Mutable
         private BlobBuilder _managedResources;
         private BlobBuilder _mappedFieldData;
         private MethodBodyStreamEncoder _methodBodyEncoder;
+        private string _symbolFilePath;
+        private Dictionary<MutableMethodBody, (StandaloneSignatureHandle LocalSignature, int CodeSize)> _debugBodies;
         private AssemblyDefinitionHandle _assemblyDefHandle;
         private ModuleDefinitionHandle _moduleDefHandle;
         
@@ -77,6 +79,9 @@ namespace LeXtudio.Metadata.Mutable
         public void Write(string fileName)
         {
             using var stream = new FileStream(fileName, FileMode.Create, FileAccess.Write);
+            _symbolFilePath = _parameters.WriteSymbols && _parameters.SymbolStream == null && !_parameters.EmbedSymbols
+                ? Path.ChangeExtension(fileName, "pdb")
+                : null;
             Write(stream);
         }
 
@@ -153,6 +158,7 @@ namespace LeXtudio.Metadata.Mutable
             _userStringHandles = new Dictionary<string, UserStringHandle>();
             _orderedTypes = new List<MutableTypeDefinition>();
             _methodBodyOffsets = new Dictionary<MutableMethodDefinition, int>();
+            _debugBodies = new Dictionary<MutableMethodBody, (StandaloneSignatureHandle LocalSignature, int CodeSize)>();
         }
 
         private void WriteAssemblyDefinition()
@@ -638,6 +644,11 @@ namespace LeXtudio.Metadata.Mutable
             // Encode IL
             var ilBytes = EncodeIL(body);
             var codeSize = ilBytes.Length;
+
+            if (_parameters.WriteSymbols)
+            {
+                _debugBodies[body] = (localSig, codeSize);
+            }
 
             // Reserve method body and exception region storage in the stream.
             var attributes = body.InitLocals ? MethodBodyAttributes.InitLocals : MethodBodyAttributes.None;
@@ -2487,6 +2498,18 @@ namespace LeXtudio.Metadata.Mutable
                 }
             }
 
+            DebugDirectoryBuilder debugDirectory = null;
+            BlobBuilder pdbBlob = null;
+            var embedSymbols = _parameters.EmbedSymbols || (_parameters.SymbolStream == null && _symbolFilePath == null);
+            if (_parameters.WriteSymbols)
+            {
+                var pdbName = _parameters.SymbolFileName
+                    ?? (_symbolFilePath != null ? Path.GetFileName(_symbolFilePath) : Path.ChangeExtension(module.Name ?? "module", "pdb"));
+                debugDirectory = MutablePdbWriter.Build(
+                    _metadata, _methodDefHandles, _debugBodies, entryPoint, pdbName, embedSymbols,
+                    _parameters.WriteLocalNames, out pdbBlob);
+            }
+
             var peBuilder = new ManagedPEBuilder(
                 peHeaderBuilder,
                 new MetadataRootBuilder(_metadata),
@@ -2494,7 +2517,7 @@ namespace LeXtudio.Metadata.Mutable
                 mappedFieldData: _mappedFieldData,
                 managedResources: _managedResources,
                 nativeResources: nativeResources,
-                debugDirectoryBuilder: null,
+                debugDirectoryBuilder: debugDirectory,
                 strongNameSignatureSize: strongNameSignatureSize,
                 entryPoint: entryPoint,
                 flags: corFlags);
@@ -2550,6 +2573,19 @@ namespace LeXtudio.Metadata.Mutable
 
             // Write to stream
             stream.Write(newBytes, 0, newBytes.Length);
+
+            if (pdbBlob != null && !embedSymbols)
+            {
+                if (_parameters.SymbolStream != null)
+                {
+                    pdbBlob.WriteContentTo(_parameters.SymbolStream);
+                }
+                else if (_symbolFilePath != null)
+                {
+                    using var pdbFile = new FileStream(_symbolFilePath, FileMode.Create, FileAccess.Write);
+                    pdbBlob.WriteContentTo(pdbFile);
+                }
+            }
         }
 
         private void WriteResources()

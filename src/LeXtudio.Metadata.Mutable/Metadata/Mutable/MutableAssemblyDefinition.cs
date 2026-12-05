@@ -302,6 +302,30 @@ namespace LeXtudio.Metadata.Mutable
         /// Whether to write symbols.
         /// </summary>
         public bool WriteSymbols { get; set; }
+
+        /// <summary>
+        /// Destination for the portable PDB when <see cref="WriteSymbols"/> is set.
+        /// When writing to a file path and this is null, a .pdb file is written next to the output.
+        /// When writing to a stream and this is null, the portable PDB is embedded in the image.
+        /// </summary>
+        public System.IO.Stream SymbolStream { get; set; }
+
+        /// <summary>
+        /// Embeds the portable PDB in the image instead of writing a separate file.
+        /// </summary>
+        public bool EmbedSymbols { get; set; }
+
+        /// <summary>
+        /// File name recorded in the debug directory (for example "MyLib.pdb").
+        /// Defaults to the module name with a .pdb extension.
+        /// </summary>
+        public string SymbolFileName { get; set; }
+
+        /// <summary>
+        /// Whether local variable names are written to the PDB. They are plain text and reveal
+        /// the original names, so this is off by default.
+        /// </summary>
+        public bool WriteLocalNames { get; set; }
     }
 
     /// <summary>
