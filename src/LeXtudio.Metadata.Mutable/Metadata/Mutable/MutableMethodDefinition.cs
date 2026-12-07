@@ -66,6 +66,16 @@ namespace LeXtudio.Metadata.Mutable
         public MutableCallingConvention CallingConvention { get; set; }
 
         /// <summary>
+        /// For a reference describing a vararg call, the index of the first variable argument; otherwise -1.
+        /// </summary>
+        public int SentinelIndex { get; set; } = -1;
+
+        /// <summary>
+        /// For a vararg call to a method of the same module, the method being called.
+        /// </summary>
+        public MutableMethodDefinition VarArgDefinition { get; set; }
+
+        /// <summary>
         /// Resolves this method reference to a method definition.
         /// </summary>
         public virtual MutableMethodDefinition Resolve()
@@ -123,6 +133,17 @@ namespace LeXtudio.Metadata.Mutable
         public MethodAttributes Attributes { get; set; }
 
         public int MetadataToken { get; set; }
+
+        /// <summary>
+        /// Metadata of the return value (attributes such as <c>[return: ...]</c> and marshalling),
+        /// or null when the method declares none.
+        /// </summary>
+        public MutableParameterDefinition ReturnParameter { get; set; }
+
+        /// <summary>
+        /// Declarative security on this method.
+        /// </summary>
+        public List<MutableSecurityDeclaration> SecurityDeclarations { get; } = new List<MutableSecurityDeclaration>();
 
         /// <summary>
         /// Implementation attributes.
@@ -348,6 +369,21 @@ namespace LeXtudio.Metadata.Mutable
         /// The parameter attributes.
         /// </summary>
         public ParameterAttributes Attributes { get; set; }
+
+        /// <summary>
+        /// The raw marshalling descriptor (<c>[MarshalAs]</c>), or null.
+        /// </summary>
+        public byte[] MarshalDescriptor { get; set; }
+
+        // The name made up for a parameter that was read without a Param row.
+        internal string PlaceholderName { get; set; }
+
+        /// <summary>
+        /// Whether the parameter has nothing to record beyond its type, as read.
+        /// </summary>
+        internal bool NeedsNoMetadataRow =>
+            PlaceholderName != null && Name == PlaceholderName && Attributes == ParameterAttributes.None &&
+            CustomAttributes.Count == 0 && MarshalDescriptor == null && DefaultValue == null;
 
         /// <summary>
         /// The type of the parameter.

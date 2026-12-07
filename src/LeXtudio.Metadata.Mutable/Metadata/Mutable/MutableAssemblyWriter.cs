@@ -61,6 +61,15 @@ namespace LeXtudio.Metadata.Mutable
         private Dictionary<MutableModuleReference, ModuleReferenceHandle> _modRefHandles;
         private Dictionary<string, ModuleReferenceHandle> _modRefNameHandles;
         private Dictionary<string, UserStringHandle> _userStringHandles;
+        private Dictionary<MutableInterfaceImplementation, InterfaceImplementationHandle> _interfaceHandles;
+        private Dictionary<MutableGenericParameterConstraint, GenericParameterConstraintHandle> _constraintHandles;
+        // Rows of the reference tables, so that equal references share a row.
+        private Dictionary<(EntityHandle Scope, StringHandle Namespace, StringHandle Name), TypeReferenceHandle> _typeRefRows;
+        private Dictionary<BlobHandle, TypeSpecificationHandle> _typeSpecRows;
+        private Dictionary<(EntityHandle Parent, StringHandle Name, BlobHandle Signature), MemberReferenceHandle> _memberRefRows;
+        private Dictionary<(EntityHandle Method, BlobHandle Signature), MethodSpecificationHandle> _methodSpecRows;
+        private Dictionary<BlobHandle, StandaloneSignatureHandle> _standaloneRows;
+        private Dictionary<(EntityHandle Declaring, string Namespace, string Name), TypeDefinitionHandle> _localTypes;
         private List<MutableTypeDefinition> _orderedTypes;
         private Dictionary<MutableMethodDefinition, int> _methodBodyOffsets;
 
@@ -125,6 +134,9 @@ namespace LeXtudio.Metadata.Mutable
             // Custom attributes
             WriteCustomAttributes();
 
+            WriteSecurityDeclarations();
+            WriteExportedTypes();
+
             // Encode managed resources (embedded/linked)
             WriteResources();
             
@@ -156,6 +168,14 @@ namespace LeXtudio.Metadata.Mutable
             _modRefHandles = new Dictionary<MutableModuleReference, ModuleReferenceHandle>();
             _modRefNameHandles = new Dictionary<string, ModuleReferenceHandle>(StringComparer.Ordinal);
             _userStringHandles = new Dictionary<string, UserStringHandle>();
+            _interfaceHandles = new Dictionary<MutableInterfaceImplementation, InterfaceImplementationHandle>();
+            _constraintHandles = new Dictionary<MutableGenericParameterConstraint, GenericParameterConstraintHandle>();
+            _typeRefRows = new Dictionary<(EntityHandle, StringHandle, StringHandle), TypeReferenceHandle>();
+            _typeSpecRows = new Dictionary<BlobHandle, TypeSpecificationHandle>();
+            _memberRefRows = new Dictionary<(EntityHandle, StringHandle, BlobHandle), MemberReferenceHandle>();
+            _methodSpecRows = new Dictionary<(EntityHandle, BlobHandle), MethodSpecificationHandle>();
+            _standaloneRows = new Dictionary<BlobHandle, StandaloneSignatureHandle>();
+            _localTypes = new Dictionary<(EntityHandle, string, string), TypeDefinitionHandle>();
             _orderedTypes = new List<MutableTypeDefinition>();
             _methodBodyOffsets = new Dictionary<MutableMethodDefinition, int>();
             _debugBodies = new Dictionary<MutableMethodBody, (StandaloneSignatureHandle LocalSignature, int CodeSize)>();
@@ -249,6 +269,20 @@ namespace LeXtudio.Metadata.Mutable
             }
 
             _orderedTypes.Sort(CompareTypeDefinitionOrder);
+
+            // TypeDef rows follow this order. Assign the handles up front so that a base type
+            // declared later is still referred to by its definition.
+            for (int i = 0; i < _orderedTypes.Count; i++)
+            {
+                var type = _orderedTypes[i];
+                var handle = MetadataTokens.TypeDefinitionHandle(i + 1);
+                _typeDefHandles[type] = handle;
+
+                var declaring = type.DeclaringType is MutableTypeDefinition parent && _typeDefHandles.TryGetValue(parent, out var parentHandle)
+                    ? (EntityHandle)parentHandle
+                    : default;
+                _localTypes[(declaring, declaring.IsNil ? type.Namespace ?? string.Empty : string.Empty, type.Name)] = handle;
+            }
 
             var fieldIndex = 1;
             var methodIndex = 1;
@@ -400,7 +434,7 @@ namespace LeXtudio.Metadata.Mutable
             foreach (var iface in type.Interfaces)
             {
                 var ifaceHandle = GetTypeHandle(iface.InterfaceType);
-                _metadata.AddInterfaceImplementation(typeHandle, ifaceHandle);
+                _interfaceHandles[iface] = _metadata.AddInterfaceImplementation(typeHandle, ifaceHandle);
             }
         }
 
@@ -437,11 +471,18 @@ namespace LeXtudio.Metadata.Mutable
             var signature = EncodeFieldSignature(field.FieldType);
             
             var handle = _metadata.AddFieldDefinition(
-                field.Attributes,
+                field.MarshalDescriptor != null
+                    ? field.Attributes | FieldAttributes.HasFieldMarshal
+                    : field.Attributes & ~FieldAttributes.HasFieldMarshal,
                 _metadata.GetOrAddString(field.Name),
                 _metadata.GetOrAddBlob(signature));
-            
+
             _fieldDefHandles[field] = handle;
+
+            if (field.MarshalDescriptor != null)
+            {
+                _metadata.AddMarshallingDescriptor(handle, _metadata.GetOrAddBlob(field.MarshalDescriptor));
+            }
 
             // Re-emit FieldLayout table entries for explicit-layout fields.
             if (field.Offset >= 0)
@@ -495,20 +536,40 @@ namespace LeXtudio.Metadata.Mutable
             _methodDefHandles[method] = handle;
             WriteMethodImport(method, handle);
             
-            // Write parameters
+            // Write parameters; sequence number 0 is the return value and comes first.
+            if (method.ReturnParameter != null)
+            {
+                WriteParameter(method.ReturnParameter, 0);
+            }
+
             foreach (var param in method.Parameters)
             {
-                var paramHandle = _metadata.AddParameter(
-                    param.Attributes,
-                    _metadata.GetOrAddString(param.Name ?? ""),
-                    param.Index + 1); // Sequence number is 1-based
-
-                _parameterHandles[param] = paramHandle;
-                
-                if (param.DefaultValue != null || (param.Attributes & ParameterAttributes.HasDefault) != 0)
+                if (!param.NeedsNoMetadataRow)
                 {
-                    _metadata.AddConstant(paramHandle, param.DefaultValue);
+                    WriteParameter(param, param.Index + 1); // Sequence number is 1-based
                 }
+            }
+        }
+
+        private void WriteParameter(MutableParameterDefinition param, int sequenceNumber)
+        {
+            var paramHandle = _metadata.AddParameter(
+                param.MarshalDescriptor != null
+                    ? param.Attributes | ParameterAttributes.HasFieldMarshal
+                    : param.Attributes & ~ParameterAttributes.HasFieldMarshal,
+                string.IsNullOrEmpty(param.Name) ? default : _metadata.GetOrAddString(param.Name),
+                sequenceNumber);
+
+            _parameterHandles[param] = paramHandle;
+
+            if (param.MarshalDescriptor != null)
+            {
+                _metadata.AddMarshallingDescriptor(paramHandle, _metadata.GetOrAddBlob(param.MarshalDescriptor));
+            }
+
+            if (param.DefaultValue != null || (param.Attributes & ParameterAttributes.HasDefault) != 0)
+            {
+                _metadata.AddConstant(paramHandle, param.DefaultValue);
             }
         }
 
@@ -568,29 +629,9 @@ namespace LeXtudio.Metadata.Mutable
             foreach (var kvp in _methodDefHandles)
             {
                 var method = kvp.Key;
-                var declaringType = method?.DeclaringType as MutableTypeDefinition;
-                var isInterface = declaringType != null && declaringType.IsInterface;
-
-                if (declaringType != null && declaringType.Namespace == "SkipVirtualMethodTest" && declaringType.Name == "Interface1")
-                {
-                    LoggerService.Logger.LogDebug(
-                        $"SkipVirtualMethodTest.Interface1::{method.Name} attrs={method.Attributes} isInterface={isInterface} bodyNull={method.Body == null}");
-                }
-
-                if (method?.Body != null && (method.IsAbstract || isInterface))
-                {
-                    LoggerService.Logger.LogDebug(
-                        $"Method has body but abstract/interface: {declaringType?.FullName}::{method.Name} attrs={method.Attributes} isInterface={isInterface} bodyInstr={method.Body.Instructions.Count}");
-                }
-                
                 if (!CanWriteBody(method))
                     continue;
 
-                if (method.IsAbstract || isInterface)
-                {
-                    LoggerService.Logger.LogDebug(
-                        $"Encoding body for abstract/interface: {declaringType?.FullName}::{method.Name} attrs={method.Attributes} isInterface={isInterface}");
-                }
                 
                 var offset = EncodeMethodBody(method.Body);
                 _methodBodyOffsets[method] = offset;
@@ -605,8 +646,6 @@ namespace LeXtudio.Metadata.Mutable
             if (method.IsAbstract || method.IsPInvokeImpl || method.IsRuntime)
                 return false;
 
-            if (method.DeclaringType is MutableTypeDefinition declaringType && declaringType.IsInterface)
-                return false;
 
             // Only emit IL bodies for IL methods.
             if ((method.ImplAttributes & MethodImplAttributes.CodeTypeMask) != MethodImplAttributes.IL)
@@ -638,7 +677,7 @@ namespace LeXtudio.Metadata.Mutable
                     EncodeTypeToBuilder(localsBuilder.AddVariable().Type(isPinned: isPinned), variableType);
                 }
                 
-                localSig = _metadata.AddStandaloneSignature(_metadata.GetOrAddBlob(localsEncoder));
+                localSig = AddStandaloneSignature(localsEncoder);
             }
             
             // Encode IL
@@ -838,8 +877,11 @@ namespace LeXtudio.Metadata.Mutable
                     break;
                     
                 case MutableOperandType.InlineSig:
-                    // Standalone signature
-                    WriteInt32(bytes, instruction.Operand is int sigToken ? sigToken : 0);
+                    if (instruction.Operand is not MutableCallSite callSite)
+                        throw new InvalidOperationException(
+                            $"'{instruction.OpCode.Name}' in '{body.Method?.FullName}' needs a call site operand.");
+
+                    WriteMetadataToken(bytes, AddStandaloneSignature(EncodeCallSite(callSite)));
                     break;
             }
         }
@@ -1085,7 +1127,7 @@ namespace LeXtudio.Metadata.Mutable
                 foreach (var constraint in gp.Constraints)
                 {
                     var constraintType = GetTypeHandle(constraint.ConstraintType);
-                    _metadata.AddGenericParameterConstraint(gpHandle, constraintType);
+                    _constraintHandles[constraint] = _metadata.AddGenericParameterConstraint(gpHandle, constraintType);
                 }
             }
         }
@@ -1138,6 +1180,23 @@ namespace LeXtudio.Metadata.Mutable
             WriteGenericParameterCustomAttributes(type);
             WritePropertyCustomAttributes(type);
             WriteEventCustomAttributes(type);
+
+            foreach (var implementation in type.Interfaces)
+            {
+                if (_interfaceHandles.TryGetValue(implementation, out var implementationHandle))
+                {
+                    AddCustomAttributes(implementationHandle, implementation.CustomAttributes);
+                }
+            }
+
+            foreach (var constraint in type.GenericParameters.Concat(type.Methods.SelectMany(m => m.GenericParameters))
+                         .SelectMany(gp => gp.Constraints))
+            {
+                if (_constraintHandles.TryGetValue(constraint, out var constraintHandle))
+                {
+                    AddCustomAttributes(constraintHandle, constraint.CustomAttributes);
+                }
+            }
         }
 
         private void WriteMethodCustomAttributes(MutableTypeDefinition type)
@@ -1147,6 +1206,11 @@ namespace LeXtudio.Metadata.Mutable
                 if (_methodDefHandles.TryGetValue(method, out var methodHandle))
                 {
                     AddCustomAttributes(methodHandle, method.CustomAttributes);
+                }
+
+                if (method.ReturnParameter != null && _parameterHandles.TryGetValue(method.ReturnParameter, out var returnHandle))
+                {
+                    AddCustomAttributes(returnHandle, method.ReturnParameter.CustomAttributes);
                 }
 
                 foreach (var param in method.Parameters)
@@ -1224,7 +1288,10 @@ namespace LeXtudio.Metadata.Mutable
             try
             {
                 var constructor = GetMethodHandle(attr.Constructor);
-                var value = EncodeCustomAttributeValue(attr);
+                var value = attr.TryGetOriginalValue(out var original)
+                    ? _metadata.GetOrAddBlob(original)
+                    : EncodeCustomAttributeValue(attr);
+
 
                 _metadata.AddCustomAttribute(
                     parent: parent,
@@ -1267,7 +1334,7 @@ namespace LeXtudio.Metadata.Mutable
 
                 if (expectedType?.FullName == "System.Object")
                 {
-                    WriteBoxedCustomAttributeArgument(builder, argument?.Value);
+                    WriteObjectArgument(builder, argument);
                     continue;
                 }
 
@@ -1299,9 +1366,30 @@ namespace LeXtudio.Metadata.Mutable
             MutableCustomAttributeNamedArgument argument)
         {
             builder.WriteByte(kind);
+            if (argument.Argument?.IsBoxed == true)
+            {
+                builder.WriteByte(0x51); // ELEMENT_TYPE_BOXED
+                WriteSerializedString(builder, argument.Name);
+                WriteObjectArgument(builder, argument.Argument);
+                return;
+            }
+
             EncodeCustomAttributeFieldOrPropType(builder, argument.Argument);
             WriteSerializedString(builder, argument.Name);
             EncodeCustomAttributeArgument(builder, argument.Argument);
+        }
+
+        // A value for something declared as object: its type, then the value.
+        private void WriteObjectArgument(BlobBuilder builder, MutableCustomAttributeArgument argument)
+        {
+            if (argument?.Type == null || argument.Type.FullName == "System.Object")
+            {
+                WriteBoxedCustomAttributeArgument(builder, argument?.Value);
+                return;
+            }
+
+            EncodeCustomAttributeFieldOrPropType(builder, argument);
+            EncodeCustomAttributeArgument(builder, argument);
         }
 
         private void EncodeCustomAttributeArgument(BlobBuilder builder, MutableCustomAttributeArgument arg)
@@ -1324,6 +1412,27 @@ namespace LeXtudio.Metadata.Mutable
                     return;
 
                 builder.WriteInt32(0);
+                return;
+            }
+
+            if (arg.Type is MutableArrayType declaredArray)
+            {
+                if (arg.Value is not IEnumerable<MutableCustomAttributeArgument> elements)
+                {
+                    builder.WriteInt32(-1); // null array
+                    return;
+                }
+
+                var items = elements.ToList();
+                builder.WriteInt32(items.Count);
+                foreach (var item in items)
+                {
+                    if (declaredArray.ElementType?.FullName == "System.Object")
+                        WriteObjectArgument(builder, item);
+                    else
+                        EncodeCustomAttributeArgument(builder, item);
+                }
+
                 return;
             }
 
@@ -1463,7 +1572,9 @@ namespace LeXtudio.Metadata.Mutable
             if (type is MutableArrayType arrayType)
             {
                 builder.WriteByte(0x1d); // ELEMENT_TYPE_SZARRAY
-                EncodeCustomAttributeFieldOrPropType(builder, new MutableCustomAttributeArgument(arrayType.ElementType, null));
+                var first = (argument.Value as IEnumerable<MutableCustomAttributeArgument>)?.FirstOrDefault();
+                var elementValue = arrayType.ElementType?.FullName == "System.Object" ? null : first?.Value;
+                EncodeCustomAttributeFieldOrPropType(builder, new MutableCustomAttributeArgument(arrayType.ElementType, elementValue));
                 return;
             }
 
@@ -1473,7 +1584,13 @@ namespace LeXtudio.Metadata.Mutable
                 return;
             }
 
-            if (type?.Resolve() is MutableTypeDefinition enumDef && enumDef.IsEnum)
+            // An integral value of a type that is not itself primitive can only be an enum,
+            // including one from another assembly that cannot be resolved here.
+            var isEnumValue = argument.Value is IConvertible convertible &&
+                              convertible.GetTypeCode() >= TypeCode.Boolean &&
+                              convertible.GetTypeCode() <= TypeCode.UInt64 &&
+                              type.FullName != "System." + convertible.GetTypeCode();
+            if (isEnumValue || (type.Resolve() is MutableTypeDefinition enumDef && enumDef.IsEnum))
             {
                 builder.WriteByte(0x55); // ELEMENT_TYPE_ENUM
                 WriteSerializedString(builder, GetCustomAttributeTypeName(type));
@@ -1520,15 +1637,40 @@ namespace LeXtudio.Metadata.Mutable
             if (typeRef == null)
                 return null;
 
-            var typeName = typeRef.FullName?.Replace('/', '+');
+            var typeName = GetCustomAttributeTypeNameWithoutAssembly(typeRef);
             var assemblyName = GetCustomAttributeTypeAssemblyName(typeRef);
             return string.IsNullOrEmpty(assemblyName)
                 ? typeName
                 : $"{typeName}, {assemblyName}";
         }
 
+        private static string GetCustomAttributeTypeNameWithoutAssembly(MutableTypeReference typeRef)
+        {
+            switch (typeRef)
+            {
+                case MutableArrayType array:
+                    var dimensions = array.Rank == 1 && !array.HasShape ? string.Empty : array.Rank == 1 ? "*" : new string(',', array.Rank - 1);
+                    return GetCustomAttributeTypeNameWithoutAssembly(array.ElementType) + "[" + dimensions + "]";
+                case MutablePointerType pointer:
+                    return GetCustomAttributeTypeNameWithoutAssembly(pointer.ElementType) + "*";
+                case MutableByReferenceType byReference:
+                    return GetCustomAttributeTypeNameWithoutAssembly(byReference.ElementType) + "&";
+                default:
+                    return typeRef.FullName?.Replace('/', '+');
+            }
+        }
+
         private string GetCustomAttributeTypeAssemblyName(MutableTypeReference typeRef)
         {
+            // Arrays, pointers and references belong to the assembly of their element type.
+            while (true)
+            {
+                if (typeRef is MutableArrayType array) typeRef = array.ElementType;
+                else if (typeRef is MutablePointerType pointer) typeRef = pointer.ElementType;
+                else if (typeRef is MutableByReferenceType byReference) typeRef = byReference.ElementType;
+                else break;
+            }
+
             var rootType = typeRef;
             while (rootType?.DeclaringType != null)
             {
@@ -1619,44 +1761,67 @@ namespace LeXtudio.Metadata.Mutable
 
         private BlobBuilder EncodeMethodSignature(MutableMethodDefinition method)
         {
-            var builder = new BlobBuilder();
-            var encoder = new BlobEncoder(builder);
-            
-            encoder.MethodSignature(
-                SignatureCallingConvention.Default, 
-                method.GenericParameters.Count, 
-                !method.IsStatic)
-                .Parameters(
-                    method.Parameters.Count,
-                    returnType => EncodeReturnType(returnType, method.ReturnType),
-                    parameters =>
-                    {
-                        foreach (var param in method.Parameters)
-                        {
-                            var paramEncoder = parameters.AddParameter();
-                            EncodeParameterType(paramEncoder, param.ParameterType);
-                        }
-                    });
-            
-            return builder;
+            return EncodeMethodSignature(
+                GetCallingConvention(method),
+                !method.IsStatic,
+                false,
+                method.GenericParameters.Count,
+                method.ReturnType,
+                method.Parameters.Select(p => p.ParameterType).ToList(),
+                -1);
         }
 
-        private void EncodeParameterType(ParameterTypeEncoder paramEncoder, MutableTypeReference type)
+        private static SignatureCallingConvention GetCallingConvention(MutableMethodReference method) =>
+            method.CallingConvention == MutableCallingConvention.VarArg
+                ? SignatureCallingConvention.VarArgs
+                : SignatureCallingConvention.Default;
+
+        private BlobBuilder EncodeCallSite(MutableCallSite callSite)
         {
-            // Handle modified types (modreq/modopt) at the parameter level
-            if (type is MutableModifiedType modifiedType)
-            {
-                var modifierHandle = GetTypeHandle(modifiedType.Modifier);
-                var modifiersEncoder = paramEncoder.CustomModifiers();
-                modifiersEncoder.AddModifier(modifierHandle, isOptional: !modifiedType.IsRequired);
-                
-                // After adding modifiers, encode the underlying type
-                EncodeTypeToBuilder(paramEncoder.Type(), modifiedType.ElementType);
-            }
+            return EncodeMethodSignature(
+                callSite.CallingConvention,
+                callSite.HasThis,
+                callSite.ExplicitThis,
+                0,
+                callSite.ReturnType,
+                callSite.ParameterTypes,
+                callSite.SentinelIndex);
+        }
+
+        private BlobBuilder EncodeMethodSignature(
+            SignatureCallingConvention convention,
+            bool hasThis,
+            bool explicitThis,
+            int genericParameterCount,
+            MutableTypeReference returnType,
+            IReadOnlyList<MutableTypeReference> parameterTypes,
+            int sentinelIndex)
+        {
+            var header = (byte)convention;
+            if (genericParameterCount > 0) header |= (byte)SignatureAttributes.Generic;
+            if (hasThis) header |= (byte)SignatureAttributes.Instance;
+            if (explicitThis) header |= (byte)SignatureAttributes.ExplicitThis;
+
+            var builder = new BlobBuilder();
+            builder.WriteByte(header);
+            if (genericParameterCount > 0)
+                builder.WriteCompressedInteger(genericParameterCount);
+            builder.WriteCompressedInteger(parameterTypes.Count);
+
+            var encoder = new SignatureTypeEncoder(builder);
+            if (returnType == null)
+                builder.WriteByte((byte)SignatureTypeCode.Void);
             else
+                EncodeTypeToBuilder(encoder, returnType);
+
+            for (int i = 0; i < parameterTypes.Count; i++)
             {
-                EncodeTypeToBuilder(paramEncoder.Type(), type);
+                if (i == sentinelIndex)
+                    builder.WriteByte((byte)SignatureTypeCode.Sentinel);
+                EncodeTypeToBuilder(encoder, parameterTypes[i]);
             }
+
+            return builder;
         }
 
         private void EncodeReturnType(ReturnTypeEncoder encoder, MutableTypeReference type)
@@ -1760,6 +1925,13 @@ namespace LeXtudio.Metadata.Mutable
                 return;
             }
 
+            if (type is MutableFunctionPointerType functionPointer)
+            {
+                encoder.Builder.WriteByte((byte)SignatureTypeCode.FunctionPointer);
+                EncodeCallSite(functionPointer.Signature).WriteContentTo(encoder.Builder);
+                return;
+            }
+
             if (TryEncodePrimitiveType(encoder, type.FullName))
                 return;
 
@@ -1790,6 +1962,7 @@ namespace LeXtudio.Metadata.Mutable
                 case "System.UIntPtr": encoder.UIntPtr(); return true;
                 case "System.String": encoder.String(); return true;
                 case "System.Object": encoder.Object(); return true;
+                case "System.TypedReference": encoder.Builder.WriteByte((byte)SignatureTypeCode.TypedReference); return true;
                 default: return false;
             }
         }
@@ -1809,7 +1982,7 @@ namespace LeXtudio.Metadata.Mutable
 
         private void EncodeArrayType(SignatureTypeEncoder encoder, MutableArrayType arrayType)
         {
-            if (arrayType.Rank == 1)
+            if (arrayType.Rank == 1 && !arrayType.HasShape)
             {
                 EncodeTypeToBuilder(encoder.SZArray(), arrayType.ElementType);
                 return;
@@ -1817,8 +1990,8 @@ namespace LeXtudio.Metadata.Mutable
 
             encoder.Array(
                 e => EncodeTypeToBuilder(e, arrayType.ElementType),
-                s => s.Shape(arrayType.Rank, System.Collections.Immutable.ImmutableArray<int>.Empty,
-                    System.Collections.Immutable.ImmutableArray<int>.Empty));
+                s => s.Shape(arrayType.Rank, System.Collections.Immutable.ImmutableArray.CreateRange(arrayType.Sizes),
+                    System.Collections.Immutable.ImmutableArray.CreateRange(arrayType.LowerBounds)));
         }
 
         private void EncodeByReferenceType(SignatureTypeEncoder encoder, MutableByReferenceType byRefType)
@@ -1884,27 +2057,22 @@ namespace LeXtudio.Metadata.Mutable
             if (_typeRefHandles.TryGetValue(type, out var existing))
                 return existing;
 
-            if (type is MutableGenericParameter)
-            {
-                var sig = new BlobBuilder();
-                var sigEncoder = new BlobEncoder(sig);
-                EncodeTypeToBuilder(sigEncoder.TypeSpecificationSignature(), type);
-
-                var specHandle = _metadata.AddTypeSpecification(_metadata.GetOrAddBlob(sig));
-                _typeRefHandles[type] = specHandle;
-                return specHandle;
-            }
-
             // Need to create a type reference or type spec
-            if (type is MutableGenericInstanceType || type is MutableArrayType || 
-                type is MutableByReferenceType || type is MutablePointerType)
+            if (type is MutableGenericParameter || type is MutableGenericInstanceType || type is MutableArrayType ||
+                type is MutableByReferenceType || type is MutablePointerType || type is MutableFunctionPointerType ||
+                type is MutableModifiedType)
             {
-                // Create TypeSpec
                 var sig = new BlobBuilder();
                 var sigEncoder = new BlobEncoder(sig);
                 EncodeTypeToBuilder(sigEncoder.TypeSpecificationSignature(), type);
-                
-                var specHandle = _metadata.AddTypeSpecification(_metadata.GetOrAddBlob(sig));
+
+                var blob = _metadata.GetOrAddBlob(sig);
+                if (!_typeSpecRows.TryGetValue(blob, out var specHandle))
+                {
+                    specHandle = _metadata.AddTypeSpecification(blob);
+                    _typeSpecRows[blob] = specHandle;
+                }
+
                 _typeRefHandles[type] = specHandle;
                 return specHandle;
             }
@@ -1919,13 +2087,125 @@ namespace LeXtudio.Metadata.Mutable
                 typeNamespace = string.Empty;
             }
 
-            var refHandle = _metadata.AddTypeReference(
-                resolutionScope,
-                _metadata.GetOrAddString(typeNamespace),
-                _metadata.GetOrAddString(type.Name));
-            
+            // A reference to a type of this module uses its definition.
+            var isLocal = type.DeclaringType != null
+                ? resolutionScope.Kind == HandleKind.TypeDefinition
+                : type.Scope == null
+                    ? ReferenceEquals(type.Module, _assembly.MainModule)
+                    : ReferenceEquals(type.Scope, _assembly.MainModule);
+            if (isLocal)
+            {
+                var declaring = type.DeclaringType != null ? resolutionScope : default;
+                if (_localTypes.TryGetValue((declaring, typeNamespace, type.Name), out var localHandle))
+                {
+                    _typeRefHandles[type] = localHandle;
+                    return localHandle;
+                }
+            }
+
+            var key = (resolutionScope, _metadata.GetOrAddString(typeNamespace), _metadata.GetOrAddString(type.Name));
+            if (!_typeRefRows.TryGetValue(key, out var refHandle))
+            {
+                refHandle = _metadata.AddTypeReference(key.Item1, key.Item2, key.Item3);
+                _typeRefRows[key] = refHandle;
+            }
+
             _typeRefHandles[type] = refHandle;
             return refHandle;
+        }
+
+        private StandaloneSignatureHandle AddStandaloneSignature(BlobBuilder signature)
+        {
+            var blob = _metadata.GetOrAddBlob(signature);
+            if (!_standaloneRows.TryGetValue(blob, out var handle))
+            {
+                handle = _metadata.AddStandaloneSignature(blob);
+                _standaloneRows[blob] = handle;
+            }
+
+            return handle;
+        }
+
+        private MemberReferenceHandle AddMemberReference(EntityHandle parent, string name, BlobBuilder signature)
+        {
+            var key = (parent, _metadata.GetOrAddString(name), _metadata.GetOrAddBlob(signature));
+            if (!_memberRefRows.TryGetValue(key, out var handle))
+            {
+                handle = _metadata.AddMemberReference(key.Item1, key.Item2, key.Item3);
+                _memberRefRows[key] = handle;
+            }
+
+            return handle;
+        }
+
+        private void WriteSecurityDeclarations()
+        {
+            if (!_assemblyDefHandle.IsNil)
+                WriteSecurityDeclarations(_assemblyDefHandle, _assembly.SecurityDeclarations);
+
+            foreach (var type in _orderedTypes)
+            {
+                WriteSecurityDeclarations(_typeDefHandles[type], type.SecurityDeclarations);
+                foreach (var method in type.Methods)
+                {
+                    if (_methodDefHandles.TryGetValue(method, out var methodHandle))
+                        WriteSecurityDeclarations(methodHandle, method.SecurityDeclarations);
+                }
+            }
+        }
+
+        private void WriteSecurityDeclarations(EntityHandle parent, IEnumerable<MutableSecurityDeclaration> declarations)
+        {
+            foreach (var declaration in declarations)
+            {
+                if (declaration.PermissionSet == null)
+                    continue;
+
+                _metadata.AddDeclarativeSecurityAttribute(
+                    parent,
+                    (DeclarativeSecurityAction)declaration.Action,
+                    _metadata.GetOrAddBlob(declaration.PermissionSet));
+            }
+        }
+
+        private void WriteExportedTypes()
+        {
+            var handles = new Dictionary<MutableExportedType, ExportedTypeHandle>();
+            foreach (var exported in _assembly.MainModule.ExportedTypes)
+            {
+                WriteExportedType(exported, handles);
+            }
+        }
+
+        private ExportedTypeHandle WriteExportedType(MutableExportedType exported, Dictionary<MutableExportedType, ExportedTypeHandle> handles)
+        {
+            if (handles.TryGetValue(exported, out var existing))
+                return existing;
+
+            EntityHandle implementation = default;
+            if (exported.Scope is MutableExportedType parent)
+            {
+                var parentHandle = WriteExportedType(parent, handles);
+                if (!parentHandle.IsNil)
+                    implementation = parentHandle;
+            }
+            else if (exported.Scope is MutableAssemblyNameReference assembly &&
+                     TryGetOrAddAssemblyReference(assembly.Name, assembly.Version, assembly.Culture, assembly.PublicKeyToken, assembly.Attributes, out var assemblyHandle))
+            {
+                implementation = assemblyHandle;
+            }
+
+            if (implementation.IsNil)
+                return default;
+
+            var handle = _metadata.AddExportedType(
+                exported.Attributes,
+                string.IsNullOrEmpty(exported.Namespace) ? default : _metadata.GetOrAddString(exported.Namespace),
+                _metadata.GetOrAddString(exported.Name),
+                implementation,
+                exported.TypeDefinitionId);
+            handles[exported] = handle;
+            return handle;
         }
 
         private EntityHandle GetResolutionScopeHandle(MutableTypeReference type)
@@ -2069,7 +2349,13 @@ namespace LeXtudio.Metadata.Mutable
                     EncodeTypeToBuilder(argsEncoder.AddArgument(), arg);
                 }
 
-                var specHandle = _metadata.AddMethodSpecification(elementHandle, _metadata.GetOrAddBlob(specSig));
+                var specKey = (elementHandle, _metadata.GetOrAddBlob(specSig));
+                if (!_methodSpecRows.TryGetValue(specKey, out var specHandle))
+                {
+                    specHandle = _metadata.AddMethodSpecification(specKey.Item1, specKey.Item2);
+                    _methodSpecRows[specKey] = specHandle;
+                }
+
                 _methodRefHandles[method] = specHandle;
                 return specHandle;
             }
@@ -2084,14 +2370,19 @@ namespace LeXtudio.Metadata.Mutable
                 return existing;
 
             // Create MemberRef
-            var declaringHandle = GetTypeHandle(method.DeclaringType);
-            var sig = EncodeMethodReferenceSignature(method);
-            
-            var refHandle = _metadata.AddMemberReference(
-                declaringHandle,
-                _metadata.GetOrAddString(method.Name),
-                _metadata.GetOrAddBlob(sig));
-            
+            EntityHandle declaringHandle;
+            var name = method.Name;
+            if (method.VarArgDefinition != null && _methodDefHandles.TryGetValue(method.VarArgDefinition, out var calledHandle))
+            {
+                declaringHandle = calledHandle;
+                name = method.VarArgDefinition.Name;
+            }
+            else
+            {
+                declaringHandle = GetTypeHandle(method.DeclaringType);
+            }
+
+            var refHandle = AddMemberReference(declaringHandle, name, EncodeMethodReferenceSignature(method));
             _methodRefHandles[method] = refHandle;
             return refHandle;
         }
@@ -2107,6 +2398,10 @@ namespace LeXtudio.Metadata.Mutable
             if (methodReference.DeclaringType is MutableGenericInstanceType)
                 return false;
 
+            // A vararg call needs its own signature, so it stays a member reference.
+            if (methodReference.VarArgDefinition != null || methodReference.SentinelIndex >= 0)
+                return false;
+
             MutableTypeDefinition declaringTypeDefinition = ResolveDeclaringTypeDefinition(methodReference.DeclaringType);
             if (declaringTypeDefinition == null)
                 return false;
@@ -2120,6 +2415,9 @@ namespace LeXtudio.Metadata.Mutable
                     continue;
 
                 if (candidate.Parameters.Count != methodReference.Parameters.Count)
+                    continue;
+
+                if (GetCallingConvention(candidate) != GetCallingConvention(methodReference))
                     continue;
 
                 if (!AreEquivalentTypes(candidate.ReturnType, methodReference.ReturnType))
@@ -2215,6 +2513,16 @@ namespace LeXtudio.Metadata.Mutable
             if (left is MutablePinnedType leftPinned && right is MutablePinnedType rightPinned)
                 return AreEquivalentTypes(leftPinned.ElementType, rightPinned.ElementType);
 
+            if (left is MutableFunctionPointerType leftFunction && right is MutableFunctionPointerType rightFunction)
+            {
+                var a = leftFunction.Signature;
+                var b = rightFunction.Signature;
+                return a.CallingConvention == b.CallingConvention &&
+                       a.ParameterTypes.Count == b.ParameterTypes.Count &&
+                       AreEquivalentTypes(a.ReturnType, b.ReturnType) &&
+                       a.ParameterTypes.Zip(b.ParameterTypes, AreEquivalentTypes).All(equal => equal);
+            }
+
             return string.Equals(left.FullName, right.FullName, StringComparison.Ordinal);
         }
 
@@ -2236,12 +2544,7 @@ namespace LeXtudio.Metadata.Mutable
 
             // Create MemberRef
             var declaringHandle = GetTypeHandle(field.DeclaringType);
-            var sig = EncodeFieldSignature(field.FieldType);
-            
-            var refHandle = _metadata.AddMemberReference(
-                declaringHandle,
-                _metadata.GetOrAddString(field.Name),
-                _metadata.GetOrAddBlob(sig));
+            var refHandle = AddMemberReference(declaringHandle, field.Name, EncodeFieldSignature(field.FieldType));
             
             _fieldRefHandles[field] = refHandle;
             return refHandle;
@@ -2304,26 +2607,14 @@ namespace LeXtudio.Metadata.Mutable
 
         private BlobBuilder EncodeMethodReferenceSignature(MutableMethodReference method)
         {
-            var builder = new BlobBuilder();
-            var encoder = new BlobEncoder(builder);
-            
-            encoder.MethodSignature(
-                SignatureCallingConvention.Default,
+            return EncodeMethodSignature(
+                GetCallingConvention(method),
+                method.HasThis,
+                false,
                 method.GenericParameters.Count,
-                method.HasThis)
-                .Parameters(
-                    method.Parameters.Count,
-                    returnType => EncodeReturnType(returnType, method.ReturnType),
-                    parameters =>
-                    {
-                        foreach (var param in method.Parameters)
-                        {
-                            var paramEncoder = parameters.AddParameter();
-                            EncodeParameterType(paramEncoder, param.ParameterType);
-                        }
-                    });
-            
-            return builder;
+                method.ReturnType,
+                method.Parameters.Select(p => p.ParameterType).ToList(),
+                method.SentinelIndex);
         }
 
         private EntityHandle GetMethodHandleForImpl(MutableMethodReference method)
@@ -2352,64 +2643,7 @@ namespace LeXtudio.Metadata.Mutable
         {
             var module = _assembly.MainModule;
             
-            // Determine PE characteristics
-            var characteristics = Characteristics.ExecutableImage;
-            if (module.Kind == MutableModuleKind.Dll)
-            {
-                characteristics |= Characteristics.Dll;
-            }
-
-            // Create PE builder
-            var peHeaderBuilder = new PEHeaderBuilder(
-                imageCharacteristics: characteristics,
-                subsystem: module.Kind == MutableModuleKind.Windows ? Subsystem.WindowsGui : Subsystem.WindowsCui);
-
-            // If the reader preserved the original image bytes, try to copy key
-            // PE header settings (ImageBase, SectionAlignment, FileAlignment)
-            // into the PEHeaderBuilder via reflection so that ManagedPEBuilder
-            // lays out sections consistently with the original image.
-            try
-            {
-                if (module.OriginalImageBytes != null && module.OriginalImageBytes.Length >= 0x40)
-                {
-                    using var origReader = new PEReader(new MemoryStream(module.OriginalImageBytes));
-                    var origPeHeader = origReader.PEHeaders.PEHeader;
-                    if (origPeHeader != null)
-                    {
-                        // Local helper to set a property if present on PEHeaderBuilder
-                        void TrySet(object target, string name, object val)
-                        {
-                            var prop = target.GetType().GetProperty(name);
-                            if (prop == null || !prop.CanWrite)
-                            {
-                                LeXtudio.Metadata.LoggerService.Logger.LogDebug($"MutableAssemblyWriter: PEHeaderBuilder missing property '{name}'");
-                                return;
-                            }
-                            var t = prop.PropertyType;
-                            object conv = val;
-                            if (val != null && !t.IsAssignableFrom(val.GetType()))
-                            {
-                                if (t == typeof(int)) conv = Convert.ToInt32(val);
-                                else if (t == typeof(uint)) conv = Convert.ToUInt32(val);
-                                else if (t == typeof(long)) conv = Convert.ToInt64(val);
-                                else if (t == typeof(ulong)) conv = Convert.ToUInt64(val);
-                                else conv = Convert.ChangeType(val, t);
-                            }
-                            LeXtudio.Metadata.LoggerService.Logger.LogDebug($"MutableAssemblyWriter: setting PEHeaderBuilder.{name} = {conv} (targetType={t})");
-                            prop.SetValue(target, conv);
-                            LeXtudio.Metadata.LoggerService.Logger.LogDebug($"MutableAssemblyWriter: set PEHeaderBuilder.{name}");
-                        }
-
-                        TrySet(peHeaderBuilder, "ImageBase", origPeHeader.ImageBase);
-                        TrySet(peHeaderBuilder, "SectionAlignment", origPeHeader.SectionAlignment);
-                        TrySet(peHeaderBuilder, "FileAlignment", origPeHeader.FileAlignment);
-                    }
-                }
-            }
-            catch
-            {
-                // Ignore and continue — header preservation is best-effort.
-            }
+            var peHeaderBuilder = CreatePEHeaderBuilder(module);
 
             // Create managed PE builder
             var corFlags = CorFlags.ILOnly;
@@ -2588,6 +2822,48 @@ namespace LeXtudio.Metadata.Mutable
             }
         }
 
+        private static PEHeaderBuilder CreatePEHeaderBuilder(MutableModuleDefinition module)
+        {
+            var subsystem = module.Kind == MutableModuleKind.Windows ? Subsystem.WindowsGui : Subsystem.WindowsCui;
+            var kindCharacteristics = Characteristics.ExecutableImage |
+                                      (module.Kind == MutableModuleKind.Dll ? Characteristics.Dll : 0);
+
+            if (module.OriginalImageBytes != null && module.OriginalImageBytes.Length >= 0x40)
+            {
+                using var reader = new PEReader(new MemoryStream(module.OriginalImageBytes));
+                var headers = reader.PEHeaders;
+                var original = headers.PEHeader;
+
+                // A precompiled (ReadyToRun) or mixed image is written out as IL only, so its
+                // machine and flags no longer apply.
+                if (original != null && headers.CorHeader != null && (headers.CorHeader.Flags & CorFlags.ILOnly) != 0)
+                {
+                    return new PEHeaderBuilder(
+                        machine: headers.CoffHeader.Machine,
+                        sectionAlignment: original.SectionAlignment,
+                        fileAlignment: original.FileAlignment,
+                        imageBase: original.ImageBase,
+                        majorLinkerVersion: original.MajorLinkerVersion,
+                        minorLinkerVersion: original.MinorLinkerVersion,
+                        majorOperatingSystemVersion: original.MajorOperatingSystemVersion,
+                        minorOperatingSystemVersion: original.MinorOperatingSystemVersion,
+                        majorImageVersion: original.MajorImageVersion,
+                        minorImageVersion: original.MinorImageVersion,
+                        majorSubsystemVersion: original.MajorSubsystemVersion,
+                        minorSubsystemVersion: original.MinorSubsystemVersion,
+                        subsystem: module.Kind == MutableModuleKind.Dll ? original.Subsystem : subsystem,
+                        dllCharacteristics: original.DllCharacteristics,
+                        imageCharacteristics: (headers.CoffHeader.Characteristics & ~Characteristics.Dll) | kindCharacteristics,
+                        sizeOfStackReserve: original.SizeOfStackReserve,
+                        sizeOfStackCommit: original.SizeOfStackCommit,
+                        sizeOfHeapReserve: original.SizeOfHeapReserve,
+                        sizeOfHeapCommit: original.SizeOfHeapCommit);
+                }
+            }
+
+            return new PEHeaderBuilder(imageCharacteristics: kindCharacteristics, subsystem: subsystem);
+        }
+
         private void WriteResources()
         {
             var module = _assembly.MainModule;
@@ -2596,6 +2872,22 @@ namespace LeXtudio.Metadata.Mutable
 
             foreach (var res in module.Resources)
             {
+                if (res is MutableAssemblyLinkedResource linked)
+                {
+                    var target = linked.Assembly;
+                    if (target != null &&
+                        TryGetOrAddAssemblyReference(target.Name, target.Version, target.Culture, target.PublicKeyToken, target.Attributes, out var linkedHandle))
+                    {
+                        _metadata.AddManifestResource(
+                            (ManifestResourceAttributes)linked.Attributes,
+                            _metadata.GetOrAddString(linked.Name ?? string.Empty),
+                            linkedHandle,
+                            0);
+                    }
+
+                    continue;
+                }
+
                 if (res.ResourceType != MutableResourceType.Embedded)
                     continue;
 

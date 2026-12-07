@@ -123,6 +123,11 @@ namespace LeXtudio.Metadata.Mutable
         public byte[] InitialValue { get; set; }
 
         /// <summary>
+        /// The raw marshalling descriptor (<c>[MarshalAs]</c>), or null.
+        /// </summary>
+        public byte[] MarshalDescriptor { get; set; }
+
+        /// <summary>
         /// The constant value (for const fields).
         /// </summary>
         public object Constant { get; set; }

@@ -9,5 +9,6 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/LeXtudio.Metadata.Mutable.Tests/LeXtudio.Metadata.Mutable.Tests.csproj" />
+    <Project Path="tests/RoundTripFixture/RoundTripFixture.csproj" />
   </Folder>
 </Solution>

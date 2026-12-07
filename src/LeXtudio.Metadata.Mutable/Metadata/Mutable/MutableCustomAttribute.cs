@@ -1,5 +1,8 @@
+using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
+using System.Text;
 using LeXtudio.Metadata.Abstractions;
 
 namespace LeXtudio.Metadata.Mutable
@@ -54,6 +57,156 @@ namespace LeXtudio.Metadata.Mutable
 
         IEnumerable<ICustomAttributeNamedArgument> ICustomAttribute.NamedArguments =>
             Fields.Concat(Properties);
+
+        private byte[] _originalValue;
+        private string _originalDescription;
+
+        /// <summary>
+        /// Remembers the encoded value this attribute was read from. Call once the model is complete.
+        /// </summary>
+        internal void CaptureOriginalValue(byte[] value)
+        {
+            _originalValue = value;
+            _originalDescription = Describe();
+        }
+
+        /// <summary>
+        /// Gets the encoded value that was read, if nothing it encodes has changed since. Writing it
+        /// back keeps details the model does not carry, and attributes that could not be decoded.
+        /// </summary>
+        internal bool TryGetOriginalValue(out byte[] value)
+        {
+            value = _originalValue;
+            return _originalValue != null && string.Equals(_originalDescription, Describe(), StringComparison.Ordinal);
+        }
+
+        private string Describe()
+        {
+            var builder = new StringBuilder();
+            if (Constructor != null)
+            {
+                foreach (var parameter in Constructor.Parameters)
+                {
+                    Describe(builder, parameter.ParameterType);
+                    builder.Append(';');
+                }
+            }
+
+            builder.Append('(');
+            foreach (var argument in ConstructorArguments)
+            {
+                Describe(builder, argument);
+            }
+
+            foreach (var named in Fields.Concat(Properties))
+            {
+                builder.Append(named.IsField ? 'f' : 'p').Append(named.Name).Append('=');
+                Describe(builder, named.Argument);
+            }
+
+            return builder.ToString();
+        }
+
+        private static void Describe(StringBuilder builder, MutableCustomAttributeArgument argument)
+        {
+            if (argument == null)
+            {
+                builder.Append("none;");
+                return;
+            }
+
+            Describe(builder, argument.Type);
+            builder.Append(':');
+            Describe(builder, argument.Value);
+            builder.Append(';');
+        }
+
+        private static void Describe(StringBuilder builder, object value)
+        {
+            switch (value)
+            {
+                case null:
+                    builder.Append("null");
+                    break;
+                case MutableTypeReference type:
+                    Describe(builder, type);
+                    break;
+                case MutableCustomAttributeArgument argument:
+                    Describe(builder, argument);
+                    break;
+                case string text:
+                    builder.Append(text.Length).Append('"').Append(text);
+                    break;
+                case IEnumerable<MutableCustomAttributeArgument> items:
+                    builder.Append('[');
+                    foreach (var item in items)
+                    {
+                        Describe(builder, item);
+                    }
+
+                    builder.Append(']');
+                    break;
+                default:
+                    builder.Append(value.GetType().Name).Append(' ')
+                        .Append(value is float || value is double
+                            ? ((IFormattable)value).ToString("R", CultureInfo.InvariantCulture)
+                            : Convert.ToString(value, CultureInfo.InvariantCulture));
+                    break;
+            }
+        }
+
+        // Walks the names itself: FullName is cached and would miss a renamed declaring type.
+        private static void Describe(StringBuilder builder, MutableTypeReference type)
+        {
+            switch (type)
+            {
+                case null:
+                    builder.Append('?');
+                    return;
+                case MutableArrayType array:
+                    Describe(builder, array.ElementType);
+                    builder.Append('[').Append(array.Rank).Append(']');
+                    return;
+                case MutableGenericInstanceType instance:
+                    Describe(builder, instance.ElementType);
+                    builder.Append('<');
+                    foreach (var argument in instance.GenericArguments)
+                    {
+                        Describe(builder, argument);
+                        builder.Append(',');
+                    }
+
+                    builder.Append('>');
+                    return;
+                case MutableByReferenceType byReference:
+                    Describe(builder, byReference.ElementType);
+                    builder.Append('&');
+                    return;
+                case MutablePointerType pointer:
+                    Describe(builder, pointer.ElementType);
+                    builder.Append('*');
+                    return;
+                case MutableModifiedType modified:
+                    Describe(builder, modified.ElementType);
+                    Describe(builder, modified.Modifier);
+                    return;
+                case MutableGenericParameter parameter:
+                    builder.Append('!').Append(parameter.Position);
+                    return;
+            }
+
+            if (type.DeclaringType != null)
+            {
+                Describe(builder, type.DeclaringType);
+                builder.Append('+');
+            }
+            else if (type.Scope is MutableAssemblyNameReference assembly)
+            {
+                builder.Append('[').Append(assembly.Name).Append(']');
+            }
+
+            builder.Append(type.Namespace).Append('.').Append(type.Name);
+        }
     }
 
     /// <summary>
@@ -79,6 +232,12 @@ namespace LeXtudio.Metadata.Mutable
         /// The value of the argument.
         /// </summary>
         public object Value { get; set; }
+
+        /// <summary>
+        /// Whether the field or property is declared as <see cref="object"/>, so that the value
+        /// has to be written together with its type.
+        /// </summary>
+        public bool IsBoxed { get; set; }
 
         public string TypeName => Type?.FullName ?? string.Empty;
     }

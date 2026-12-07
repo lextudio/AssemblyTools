@@ -257,7 +257,7 @@ namespace LeXtudio.Metadata.Mutable
     }
 
     /// <summary>
-    /// Security declaration on an assembly or type.
+    /// Security declaration on an assembly, type or method.
     /// </summary>
     public class MutableSecurityDeclaration
     {
@@ -265,6 +265,11 @@ namespace LeXtudio.Metadata.Mutable
         /// The security action.
         /// </summary>
         public System.Security.Permissions.SecurityAction Action { get; set; }
+
+        /// <summary>
+        /// The encoded permission set, as stored in metadata. Declarations without it are not written.
+        /// </summary>
+        public byte[] PermissionSet { get; set; }
 
         /// <summary>
         /// Security attributes.

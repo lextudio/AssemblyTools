@@ -20,5 +20,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\LeXtudio.Metadata.Mutable\LeXtudio.Metadata.Mutable.csproj" />
+    <ProjectReference Include="..\RoundTripFixture\RoundTripFixture.csproj" />
   </ItemGroup>
 </Project>

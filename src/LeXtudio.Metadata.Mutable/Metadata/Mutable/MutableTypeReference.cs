@@ -312,6 +312,22 @@ namespace LeXtudio.Metadata.Mutable
         /// </summary>
         public int Rank { get; }
 
+        /// <summary>
+        /// Whether this was declared with a general array shape (ELEMENT_TYPE_ARRAY), which for
+        /// rank 1 is a different type from the vector <c>T[]</c>.
+        /// </summary>
+        public bool HasShape { get; set; }
+
+        /// <summary>
+        /// Declared dimension sizes of a general array shape.
+        /// </summary>
+        public System.Collections.Generic.IReadOnlyList<int> Sizes { get; set; } = Array.Empty<int>();
+
+        /// <summary>
+        /// Declared lower bounds of a general array shape.
+        /// </summary>
+        public System.Collections.Generic.IReadOnlyList<int> LowerBounds { get; set; } = Array.Empty<int>();
+
         /// <inheritdoc/>
         public override bool IsArray => true;
     }
@@ -360,6 +376,66 @@ namespace LeXtudio.Metadata.Mutable
 
         /// <inheritdoc/>
         public override bool IsPointer => true;
+    }
+
+    /// <summary>
+    /// A method signature that is not attached to a method: the operand of <c>calli</c>,
+    /// or the shape of a function pointer type.
+    /// </summary>
+    public class MutableCallSite
+    {
+        /// <summary>
+        /// Creates a new call site signature.
+        /// </summary>
+        public MutableCallSite(MutableTypeReference returnType)
+        {
+            ReturnType = returnType;
+        }
+
+        /// <summary>The managed or unmanaged calling convention.</summary>
+        public System.Reflection.Metadata.SignatureCallingConvention CallingConvention { get; set; }
+
+        /// <summary>Whether an instance pointer is passed.</summary>
+        public bool HasThis { get; set; }
+
+        /// <summary>Whether the instance pointer is listed among the parameters.</summary>
+        public bool ExplicitThis { get; set; }
+
+        /// <summary>The return type, including any custom modifiers.</summary>
+        public MutableTypeReference ReturnType { get; set; }
+
+        /// <summary>The parameter types.</summary>
+        public System.Collections.Generic.List<MutableTypeReference> ParameterTypes { get; } = new System.Collections.Generic.List<MutableTypeReference>();
+
+        /// <summary>For vararg signatures, the index of the first variable argument; otherwise -1.</summary>
+        public int SentinelIndex { get; set; } = -1;
+
+        /// <inheritdoc/>
+        public override string ToString() =>
+            $"{CallingConvention} {ReturnType?.FullName} *({string.Join(",", ParameterTypes.ConvertAll(p => p?.FullName ?? "?"))})";
+    }
+
+    /// <summary>
+    /// Represents a function pointer type (<c>delegate*</c>).
+    /// </summary>
+    public class MutableFunctionPointerType : MutableTypeReference
+    {
+        /// <summary>
+        /// Creates a new function pointer type.
+        /// </summary>
+        public MutableFunctionPointerType(MutableCallSite signature, MutableModuleDefinition module)
+            : base(string.Empty, "method", module)
+        {
+            Signature = signature;
+        }
+
+        /// <summary>
+        /// The signature of the pointed-to method.
+        /// </summary>
+        public MutableCallSite Signature { get; }
+
+        /// <inheritdoc/>
+        public override string FullName => "method " + Signature;
     }
 
     /// <summary>

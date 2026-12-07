@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Program that the round-trip tests rewrite. It packs the metadata shapes the mutable
+    model has to preserve; its console output must be the same before and after rewriting.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+    <!-- Optimized IL is what gets obfuscated in practice, and keeps the fixture stable. -->
+    <Optimize>true</Optimize>
+    <NoWarn>CS0169;CS0649;CS0414;CS0067</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="resource.txt" LogicalName="RoundTripFixture.resource.txt" />
+  </ItemGroup>
+</Project>

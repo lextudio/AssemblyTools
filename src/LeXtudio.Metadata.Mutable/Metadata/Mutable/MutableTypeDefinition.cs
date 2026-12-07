@@ -148,6 +148,11 @@ namespace LeXtudio.Metadata.Mutable
         /// </summary>
         public List<MutableCustomAttribute> CustomAttributes { get; }
 
+        /// <summary>
+        /// Declarative security on this type.
+        /// </summary>
+        public List<MutableSecurityDeclaration> SecurityDeclarations { get; } = new List<MutableSecurityDeclaration>();
+
         public bool HasCustomAttributes => CustomAttributes.Count > 0;
 
         /// <summary>
@@ -367,5 +372,10 @@ namespace LeXtudio.Metadata.Mutable
         /// The constraint type.
         /// </summary>
         public MutableTypeReference ConstraintType { get; set; }
+
+        /// <summary>
+        /// Custom attributes on the constraint (for example nullability annotations).
+        /// </summary>
+        public List<MutableCustomAttribute> CustomAttributes { get; } = new List<MutableCustomAttribute>();
     }
 }

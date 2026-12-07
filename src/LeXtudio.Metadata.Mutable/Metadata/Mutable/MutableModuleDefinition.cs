@@ -353,8 +353,19 @@ namespace LeXtudio.Metadata.Mutable
         public string Name { get; set; }
 
         /// <summary>
-        /// The scope (assembly where the type is defined).
+        /// Where the type is: a <see cref="MutableAssemblyNameReference"/>, or for a nested type
+        /// the enclosing <see cref="MutableExportedType"/>.
         /// </summary>
         public object Scope { get; set; }
+
+        /// <summary>
+        /// The type attributes, including the forwarder flag.
+        /// </summary>
+        public System.Reflection.TypeAttributes Attributes { get; set; }
+
+        /// <summary>
+        /// Hint for the row of the type in the target module.
+        /// </summary>
+        public int TypeDefinitionId { get; set; }
     }
 }
