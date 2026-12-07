@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.Diagnostics.Tracing;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -21,6 +22,8 @@ namespace RoundTripFixture
         public MAttribute() { }
         public MAttribute(Type type) { Type = type; }
         public MAttribute(object boxed) { Boxed = boxed; }
+        public MAttribute(Color color, EventKeywords keywords) { C = color; K = keywords; }
+        public EventKeywords K { get; set; }
         public Type? Type { get; }
         public object? Boxed { get; }
         public int[]? A { get; set; }
@@ -38,7 +41,37 @@ namespace RoundTripFixture
     [M(DayOfWeek.Monday, F = Color.Blue, C = Color.Green, O = DayOfWeek.Sunday)]
     [M(typeof(Dictionary<string, Color>.KeyCollection), Types = new[] { typeof(Color), typeof(int[]) }, S = null)]
     [M(7L, Objects = new object[] { 1, "a", Color.Red, typeof(Color) }, O = "text", F = new[] { 1, 2 })]
+    [M(Color.Blue, (EventKeywords)5, K = (EventKeywords)(1L << 40))]
     public class Annotated { }
+
+    // A base type that is nested, and therefore defined after the types deriving from it.
+    public class Outer
+    {
+        public class Base { }
+    }
+
+    public class FromNested : Outer.Base { }
+
+    public struct Boxed
+    {
+        public int Value;
+    }
+
+    public struct Inline
+    {
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 4)] public byte[] Bytes;
+    }
+
+    public class Events
+    {
+        [Event(1, Level = EventLevel.Error, Keywords = (EventKeywords)4)]
+        public void Raise() { }
+
+#pragma warning disable SYSLIB0003
+        [System.Security.Permissions.SecurityPermission(System.Security.Permissions.SecurityAction.Demand, UnmanagedCode = true)]
+        public void Demanding() { }
+#pragma warning restore SYSLIB0003
+    }
 
     public interface IHost
     {
@@ -139,6 +172,10 @@ namespace RoundTripFixture
 
         private static int Plus(int x) => x + 1;
 
+        private static int Apply(delegate*<int, int> function, int x) => function(x);
+
+        public static string Parameter() => Apply(&Plus, 41).ToString();
+
         public static string FunctionPointers()
         {
             Managed = &Plus;
@@ -225,6 +262,17 @@ namespace RoundTripFixture
             });
             Section("function pointers", Native.FunctionPointers);
             Section("pinning", Native.Pinning);
+            Section("function pointer parameter", Native.Parameter);
+            Section("nested base", () => new FromNested().GetType().BaseType!.FullName!);
+            Section("unmanaged constraint", () => Size<long>().ToString());
+            Section("typed reference", () =>
+            {
+                var boxed = new Boxed { Value = 7 };
+                return typeof(Boxed).GetField("Value")!.GetValueDirect(__makeref(boxed))!.ToString()!;
+            });
+            Section("event", () => string.Join(" ",
+                CustomAttributeData.GetCustomAttributes(typeof(Events).GetMethod("Raise")!).Select(Describe)));
+            Section("inline array", () => Marshal.SizeOf<Inline>().ToString());
             Section("varargs", Varargs.Run);
             Section("forwarded", () => string.Join(",",
                 typeof(Program).Assembly.GetForwardedTypes().Select(t => t.FullName).OrderBy(s => s, StringComparer.Ordinal)));
@@ -273,6 +321,8 @@ namespace RoundTripFixture
                 return log;
             });
         }
+
+        private static unsafe int Size<T>() where T : unmanaged => sizeof(T);
 
         private static string Kind<T>() where T : IShape<T> => T.Kind();
 

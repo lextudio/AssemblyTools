@@ -62,6 +62,11 @@ namespace LeXtudio.Metadata.Mutable
         private string _originalDescription;
 
         /// <summary>
+        /// Set when the value that was read could not be decoded into this model.
+        /// </summary>
+        internal bool IsUndecoded { get; set; }
+
+        /// <summary>
         /// Remembers the encoded value this attribute was read from. Call once the model is complete.
         /// </summary>
         internal void CaptureOriginalValue(byte[] value)
@@ -77,7 +82,14 @@ namespace LeXtudio.Metadata.Mutable
         internal bool TryGetOriginalValue(out byte[] value)
         {
             value = _originalValue;
-            return _originalValue != null && string.Equals(_originalDescription, Describe(), StringComparison.Ordinal);
+            if (_originalValue == null)
+                return false;
+
+            // Encoding the empty model of a value that could not be decoded would damage it.
+            if (IsUndecoded && ConstructorArguments.Count == 0 && Fields.Count == 0 && Properties.Count == 0)
+                return true;
+
+            return string.Equals(_originalDescription, Describe(), StringComparison.Ordinal);
         }
 
         private string Describe()

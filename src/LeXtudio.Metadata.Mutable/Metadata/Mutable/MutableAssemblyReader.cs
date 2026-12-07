@@ -1873,6 +1873,7 @@ namespace LeXtudio.Metadata.Mutable
             catch
             {
                 // Best-effort decoding only
+                result.IsUndecoded = true;
             }
 
             return result;
@@ -2246,8 +2247,9 @@ namespace LeXtudio.Metadata.Mutable
 
             public PrimitiveTypeCode GetUnderlyingEnumType(MutableTypeReference type)
             {
-                // Only enums of this module can be inspected; others are assumed to be Int32. A wrong
-                // assumption leaves the attribute undecoded, and it is then written back unchanged.
+                // Enums of this module and of the core library can be inspected; others are assumed to
+                // be Int32. A wrong assumption leaves the attribute undecoded, and it is then written
+                // back unchanged.
                 var name = type?.FullName;
                 foreach (var candidate in _reader._typeDefCache.Values)
                 {
@@ -2260,6 +2262,15 @@ namespace LeXtudio.Metadata.Mutable
                     {
                         return code;
                     }
+                }
+
+                // The runtime's own core library has the framework's enums, such as EventKeywords.
+                // This only looks the type up; it adds nothing to the module being read.
+                var known = name == null ? null : typeof(object).Assembly.GetType(name.Replace('/', '+'));
+                if (known != null && known.IsEnum &&
+                    Enum.TryParse(Enum.GetUnderlyingType(known).Name, out PrimitiveTypeCode knownCode))
+                {
+                    return knownCode;
                 }
 
                 return PrimitiveTypeCode.Int32;

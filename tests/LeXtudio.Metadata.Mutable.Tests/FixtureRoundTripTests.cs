@@ -71,6 +71,20 @@ namespace LeXtudio.Metadata.Mutable.Tests
             Assert.Equal(references.Distinct().Count(), references.Count);
         }
 
+        [Fact]
+        public void LocalTypesAreNotReferencedThroughTypeRefs()
+        {
+            using var pe = new PEReader(File.OpenRead(Rewrite()));
+            var md = pe.GetMetadataReader();
+            var local = md.TypeReferences
+                .Select(handle => md.GetTypeReference(handle))
+                .Where(r => r.ResolutionScope.IsNil || r.ResolutionScope.Kind == HandleKind.ModuleDefinition)
+                .Select(r => md.GetString(r.Name))
+                .ToList();
+
+            Assert.Empty(local);
+        }
+
         /// <summary>
         /// After a rename, attribute values are encoded from the model instead of copied.
         /// </summary>
