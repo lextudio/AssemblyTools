@@ -140,7 +140,18 @@ namespace LeXtudio.Metadata.Mutable
         /// <summary>
         /// For nested types, the declaring type.
         /// </summary>
-        public MutableTypeReference DeclaringType { get; set; }
+        public MutableTypeReference DeclaringType
+        {
+            get => _declaringType;
+            set
+            {
+                _declaringType = value;
+                // The full name can be read while the reader has not linked a nested type yet.
+                _cachedFullName = null;
+            }
+        }
+
+        private MutableTypeReference _declaringType;
 
         /// <summary>
         /// Whether this is a value type.

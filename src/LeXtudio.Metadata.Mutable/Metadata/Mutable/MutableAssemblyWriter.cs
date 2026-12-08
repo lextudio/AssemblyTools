@@ -1634,38 +1634,16 @@ namespace LeXtudio.Metadata.Mutable
 
         private string GetCustomAttributeTypeName(MutableTypeReference typeRef)
         {
-            if (typeRef == null)
-                return null;
-
-            var typeName = GetCustomAttributeTypeNameWithoutAssembly(typeRef);
-            var assemblyName = GetCustomAttributeTypeAssemblyName(typeRef);
-            return string.IsNullOrEmpty(assemblyName)
-                ? typeName
-                : $"{typeName}, {assemblyName}";
-        }
-
-        private static string GetCustomAttributeTypeNameWithoutAssembly(MutableTypeReference typeRef)
-        {
-            switch (typeRef)
-            {
-                case MutableArrayType array:
-                    var dimensions = array.Rank == 1 && !array.HasShape ? string.Empty : array.Rank == 1 ? "*" : new string(',', array.Rank - 1);
-                    return GetCustomAttributeTypeNameWithoutAssembly(array.ElementType) + "[" + dimensions + "]";
-                case MutablePointerType pointer:
-                    return GetCustomAttributeTypeNameWithoutAssembly(pointer.ElementType) + "*";
-                case MutableByReferenceType byReference:
-                    return GetCustomAttributeTypeNameWithoutAssembly(byReference.ElementType) + "&";
-                default:
-                    return typeRef.FullName?.Replace('/', '+');
-            }
+            return typeRef == null ? null : SerializedTypeName.Format(typeRef, GetCustomAttributeTypeAssemblyName);
         }
 
         private string GetCustomAttributeTypeAssemblyName(MutableTypeReference typeRef)
         {
-            // Arrays, pointers and references belong to the assembly of their element type.
+            // Arrays, pointers, references and instances belong to the assembly of their element type.
             while (true)
             {
                 if (typeRef is MutableArrayType array) typeRef = array.ElementType;
+                else if (typeRef is MutableGenericInstanceType instance) typeRef = instance.ElementType;
                 else if (typeRef is MutablePointerType pointer) typeRef = pointer.ElementType;
                 else if (typeRef is MutableByReferenceType byReference) typeRef = byReference.ElementType;
                 else break;
