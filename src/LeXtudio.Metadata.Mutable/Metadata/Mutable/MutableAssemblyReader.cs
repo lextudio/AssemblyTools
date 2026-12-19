@@ -1409,9 +1409,12 @@ namespace LeXtudio.Metadata.Mutable
                 case HandleKind.TypeReference:
                 case HandleKind.TypeSpecification:
                     return ReadTypeReference(handle);
-                case HandleKind.MethodDefinition:
                 case HandleKind.MemberReference:
-                    return ResolveMethodToken(token);
+                    // A field of a generic instance is a member reference as well.
+                    return _metadataReader.GetMemberReference((MemberReferenceHandle)handle).GetKind() == MemberReferenceKind.Field
+                        ? ResolveFieldToken(token)
+                        : ResolveMethodToken(token);
+                case HandleKind.MethodDefinition:
                 case HandleKind.MethodSpecification:
                     return ResolveMethodToken(token);
                 case HandleKind.FieldDefinition:

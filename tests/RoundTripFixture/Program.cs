@@ -4,6 +4,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Diagnostics.Tracing;
 using System.IO;
 using System.Linq;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -220,6 +221,21 @@ namespace RoundTripFixture
         public static string Run() => Va(__arglist(1, "a", 2.5)) + " " + Count("p", __arglist(1, 2)) + " " + Va(__arglist());
     }
 
+    public class Holder<T>
+    {
+        public T? Item;
+    }
+
+    internal static class FieldTokens
+    {
+        // ldtoken of a field of a generic instance: a member reference, not a field definition.
+        public static string Run()
+        {
+            Expression<Func<Holder<string>, string?>> expression = h => h.Item;
+            return ((MemberExpression)expression.Body).Member.Name;
+        }
+    }
+
     internal static class Program
     {
         private static void Section(string name, Func<string> run)
@@ -274,6 +290,7 @@ namespace RoundTripFixture
                 CustomAttributeData.GetCustomAttributes(typeof(Events).GetMethod("Raise")!).Select(Describe)));
             Section("inline array", () => Marshal.SizeOf<Inline>().ToString());
             Section("varargs", Varargs.Run);
+            Section("generic field token", FieldTokens.Run);
             Section("forwarded", () => string.Join(",",
                 typeof(Program).Assembly.GetForwardedTypes().Select(t => t.FullName).OrderBy(s => s, StringComparer.Ordinal)));
             Section("attributes", () => string.Join(" ", CustomAttributeData.GetCustomAttributes(typeof(Annotated))
