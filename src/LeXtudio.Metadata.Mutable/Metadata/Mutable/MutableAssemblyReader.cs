@@ -65,7 +65,8 @@ namespace LeXtudio.Metadata.Mutable
         public MutableAssemblyDefinition Read(string fileName, MutableReaderParameters parameters)
         {
             _fileName = fileName;
-            var fileStream = new FileStream(fileName, FileMode.Open, FileAccess.Read);
+            // The content is copied to memory, so the file is not kept open: callers may replace or delete it.
+            using var fileStream = new FileStream(fileName, FileMode.Open, FileAccess.Read);
             return Read(fileStream, parameters ?? new MutableReaderParameters());
         }
 

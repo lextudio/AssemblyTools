@@ -97,6 +97,26 @@ namespace LeXtudio.Metadata.Mutable.Tests
             }
         }
 
+        [Fact]
+        public void TheFileIsNotKeptOpenAfterReading()
+        {
+            var path = Path.GetTempFileName();
+            try
+            {
+                File.Copy(typeof(User).Assembly.Location, path, true);
+
+                var assembly = new MutableAssemblyReader().Read(path);
+
+                // .NET applies FileShare.None on every platform, so this fails while the reader holds the file.
+                using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+                GC.KeepAlive(assembly);
+            }
+            finally
+            {
+                File.Delete(path);
+            }
+        }
+
         private static MutableTypeDefinition FindType(MutableAssemblyDefinition assembly, string name) =>
             assembly.MainModule.Types.Single(type => type.Name == nameof(DefinitionOperandTests)).NestedTypes.Single(type => type.Name == name);
 
