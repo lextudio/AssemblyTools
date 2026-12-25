@@ -43,9 +43,6 @@ namespace LeXtudio.Metadata.Mutable
         private Dictionary<GenericParameterHandle, MutableGenericParameter> _genericParameterCache;
         private Dictionary<TypeReferenceHandle, MutableTypeReference> _typeRefCache;
         private Dictionary<MemberReferenceHandle, object> _memberRefCache;
-        private Dictionary<MethodDefinitionHandle, MutableMethodReference> _methodDefRefCache;
-        private Dictionary<FieldDefinitionHandle, MutableFieldReference> _fieldDefRefCache;
-        private Dictionary<FieldDefinitionHandle, TypeDefinitionHandle> _fieldDeclaringTypeCache;
         private Dictionary<MethodSpecificationHandle, MutableMethodReference> _methodSpecCache;
         private List<(MutableMethodReference Call, MethodDefinitionHandle Target)> _varArgCalls;
         private Dictionary<InterfaceImplementationHandle, MutableInterfaceImplementation> _interfaceImplementationCache;
@@ -421,9 +418,6 @@ namespace LeXtudio.Metadata.Mutable
             _genericParameterCache = new Dictionary<GenericParameterHandle, MutableGenericParameter>();
             _typeRefCache = new Dictionary<TypeReferenceHandle, MutableTypeReference>();
             _memberRefCache = new Dictionary<MemberReferenceHandle, object>();
-            _methodDefRefCache = new Dictionary<MethodDefinitionHandle, MutableMethodReference>();
-            _fieldDefRefCache = new Dictionary<FieldDefinitionHandle, MutableFieldReference>();
-            _fieldDeclaringTypeCache = new Dictionary<FieldDefinitionHandle, TypeDefinitionHandle>();
             _methodSpecCache = new Dictionary<MethodSpecificationHandle, MutableMethodReference>();
             _asmRefCache = new Dictionary<AssemblyReferenceHandle, MutableAssemblyNameReference>();
             _modRefCache = new Dictionary<ModuleReferenceHandle, MutableModuleReference>();
@@ -588,11 +582,6 @@ namespace LeXtudio.Metadata.Mutable
 
                 _typeDefCache[handle] = type;
 
-                foreach (var fieldHandle in typeDef.GetFields())
-                {
-                    _fieldDeclaringTypeCache[fieldHandle] = handle;
-                }
-
                 // Add to module or declaring type
                 if (typeDef.IsNested)
                 {
@@ -638,15 +627,15 @@ namespace LeXtudio.Metadata.Mutable
                 }
             }
 
-            // Third pass: read members
+            // Third pass: declare the fields and methods of all types. Method bodies and explicit implementations
+            // refer to members of types which come later, so all definitions must exist before any of them is
+            // read. Then a definition token is always resolved by its handle, never by name.
             foreach (var handle in _metadataReader.TypeDefinitions)
             {
                 if (!_typeDefCache.TryGetValue(handle, out var type))
                     continue;
 
                 var typeDef = _metadataReader.GetTypeDefinition(handle);
-
-                // Read fields
                 var fieldHandles = typeDef.GetFields();
                 if (fieldHandles.Count > 0 &&
                     type.Fields.Capacity < type.Fields.Count + fieldHandles.Count)
@@ -672,6 +661,15 @@ namespace LeXtudio.Metadata.Mutable
                     var method = ReadMethodDefinition(methodHandle, type);
                     type.Methods.Add(method);
                 }
+            }
+
+            // Fourth pass: read the other members
+            foreach (var handle in _metadataReader.TypeDefinitions)
+            {
+                if (!_typeDefCache.TryGetValue(handle, out var type))
+                    continue;
+
+                var typeDef = _metadataReader.GetTypeDefinition(handle);
 
                 // Read explicit method implementations
                 var methodImplementations = typeDef.GetMethodImplementations();
@@ -724,7 +722,7 @@ namespace LeXtudio.Metadata.Mutable
                 }
             }
 
-            // Fourth pass: read properties and events (need method definitions first)
+            // Fifth pass: read properties and events
             foreach (var handle in _metadataReader.TypeDefinitions)
             {
                 if (!_typeDefCache.TryGetValue(handle, out var type))
@@ -758,6 +756,16 @@ namespace LeXtudio.Metadata.Mutable
                     type.Events.Add(evt);
                 }
             }
+
+            // Last pass: read the method bodies
+            if (_readMethodBodies)
+            {
+                foreach (var handle in _metadataReader.MethodDefinitions)
+                {
+                    if (_methodDefCache.TryGetValue(handle, out var method))
+                        ReadMethodBody(method, handle);
+                }
+            }
         }
 
         private void ReadEntryPoint()
@@ -769,7 +777,7 @@ namespace LeXtudio.Metadata.Mutable
             if (handle.Kind != HandleKind.MethodDefinition)
                 return;
 
-            if (ResolveMethodDefinitionReference((MethodDefinitionHandle)handle) is MutableMethodDefinition method)
+            if (_methodDefCache.TryGetValue((MethodDefinitionHandle)handle, out var method))
             {
                 _module.EntryPoint = method;
                 _assembly.EntryPoint = method;
@@ -985,22 +993,24 @@ namespace LeXtudio.Metadata.Mutable
                 }
             }
 
-            // Read method body if present
-            var rva = methodDef.RelativeVirtualAddress;
-            if (_readMethodBodies && rva != 0 && !method.IsAbstract && !method.IsPInvokeImpl)
-            {
-                try
-                {
-                    ReadMethodBody(method, rva, handle);
-                }
-                catch
-                {
-                    // Skip methods with unreadable bodies
-                }
-            }
-
             _methodDefCache[handle] = method;
             return method;
+        }
+
+        private void ReadMethodBody(MutableMethodDefinition method, MethodDefinitionHandle handle)
+        {
+            var rva = _metadataReader.GetMethodDefinition(handle).RelativeVirtualAddress;
+            if (rva == 0 || method.IsAbstract || method.IsPInvokeImpl)
+                return;
+
+            try
+            {
+                ReadMethodBody(method, rva, handle);
+            }
+            catch
+            {
+                // Skip methods with unreadable bodies
+            }
         }
 
         private void ReadMethodBody(MutableMethodDefinition method, int rva, MethodDefinitionHandle methodHandle)
@@ -1306,7 +1316,7 @@ namespace LeXtudio.Metadata.Mutable
             var handle = MetadataTokens.EntityHandle(token);
             if (handle.Kind == HandleKind.MethodDefinition)
             {
-                return ResolveMethodDefinitionReference((MethodDefinitionHandle)handle);
+                return _methodDefCache[(MethodDefinitionHandle)handle];
             }
             else if (handle.Kind == HandleKind.MemberReference)
             {
@@ -1324,74 +1334,13 @@ namespace LeXtudio.Metadata.Mutable
             var handle = MetadataTokens.EntityHandle(token);
             if (handle.Kind == HandleKind.FieldDefinition)
             {
-                var fieldHandle = (FieldDefinitionHandle)handle;
-                if (_fieldDefCache.TryGetValue(fieldHandle, out var field))
-                    return field;
-
-                if (_fieldDefRefCache.TryGetValue(fieldHandle, out var cachedRef))
-                    return cachedRef;
-
-                var fieldDef = _metadataReader.GetFieldDefinition(fieldHandle);
-                var name = _metadataReader.GetString(fieldDef.Name);
-                MutableTypeReference declaringType = null;
-                if (_fieldDeclaringTypeCache.TryGetValue(fieldHandle, out var declaringTypeHandle))
-                {
-                    declaringType = ReadTypeReference(declaringTypeHandle);
-                }
-                var fieldType = fieldDef.DecodeSignature(GetTypeProvider(), null);
-                var fieldDefinition = ResolveFieldDefinitionReference(name, declaringType);
-                if (fieldDefinition != null &&
-                    TryCreateSelfGenericFieldReference(fieldDefinition, declaringTypeHandle, out var selfGenericFieldReference))
-                {
-                    _fieldDefRefCache[fieldHandle] = selfGenericFieldReference;
-                    return selfGenericFieldReference;
-                }
-
-                var fieldRef = (MutableFieldReference)(fieldDefinition ?? new MutableFieldReference(name, fieldType, declaringType));
-                _fieldDefRefCache[fieldHandle] = fieldRef;
-                return fieldRef;
+                return _fieldDefCache[(FieldDefinitionHandle)handle];
             }
             else if (handle.Kind == HandleKind.MemberReference)
             {
                 return ResolveMemberReference((MemberReferenceHandle)handle) as MutableFieldReference;
             }
             return null;
-        }
-
-        private bool TryCreateSelfGenericFieldReference(
-            MutableFieldDefinition fieldDefinition,
-            EntityHandle declaringTypeHandle,
-            out MutableFieldReference fieldReference)
-        {
-            fieldReference = null;
-            if (!(fieldDefinition?.DeclaringType is MutableTypeDefinition declaringType))
-                return false;
-
-            var genericParameterCount = declaringType.GenericParameters.Count;
-            if (genericParameterCount == 0 && declaringTypeHandle.Kind == HandleKind.TypeDefinition)
-            {
-                genericParameterCount = _metadataReader.GetTypeDefinition((TypeDefinitionHandle)declaringTypeHandle)
-                    .GetGenericParameters()
-                    .Count;
-            }
-
-            if (genericParameterCount == 0)
-                return false;
-
-            var genericDeclaringType = new MutableGenericInstanceType(declaringType, genericParameterCount);
-            for (int i = 0; i < genericParameterCount; i++)
-            {
-                var parameter = i < declaringType.GenericParameters.Count
-                    ? declaringType.GenericParameters[i]
-                    : new MutableGenericParameter("T" + i.ToString(System.Globalization.CultureInfo.InvariantCulture), declaringType)
-                    {
-                        Position = i
-                    };
-                genericDeclaringType.GenericArguments.Add(parameter);
-            }
-
-            fieldReference = new MutableFieldReference(fieldDefinition.Name, fieldDefinition.FieldType, genericDeclaringType);
-            return true;
         }
 
         private MutableTypeReference ResolveTypeToken(int token)
@@ -1451,7 +1400,7 @@ namespace LeXtudio.Metadata.Mutable
         {
             if (handle.Kind == HandleKind.MethodDefinition)
             {
-                return ResolveMethodDefinitionReference((MethodDefinitionHandle)handle);
+                return _methodDefCache[(MethodDefinitionHandle)handle];
             }
             else if (handle.Kind == HandleKind.MemberReference)
             {
@@ -1459,27 +1408,6 @@ namespace LeXtudio.Metadata.Mutable
             }
 
             return null;
-        }
-
-        private MutableMethodReference ResolveMethodDefinitionReference(MethodDefinitionHandle handle)
-        {
-            if (_methodDefCache.TryGetValue(handle, out var method))
-                return method;
-
-            if (_methodDefRefCache.TryGetValue(handle, out var cached))
-                return cached;
-
-            var methodDef = _metadataReader.GetMethodDefinition(handle);
-            var declaringType = ReadTypeReference(methodDef.GetDeclaringType());
-            var methodName = _metadataReader.GetString(methodDef.Name);
-            var tempOwner = new MutableMethodReference(methodName, null, declaringType);
-            var signature = methodDef.DecodeSignature(GetTypeProvider(), new GenericContext(declaringType, tempOwner));
-            var methodRef = CreateMethodReference(methodName, signature, declaringType);
-            if (methodRef != null)
-            {
-                _methodDefRefCache[handle] = methodRef;
-            }
-            return methodRef;
         }
 
         private object ResolveMemberReference(MemberReferenceHandle handle)
@@ -1536,9 +1464,9 @@ namespace LeXtudio.Metadata.Mutable
             else
             {
                 var fieldType = memberRef.DecodeFieldSignature(GetTypeProvider(), null);
-                var fieldDefinition = declaringType is MutableGenericInstanceType
-                    ? null
-                    : ResolveFieldDefinitionReference(name, declaringType);
+                var fieldDefinition = memberRef.Parent.Kind == HandleKind.TypeDefinition
+                    ? FindFieldDefinition((TypeDefinitionHandle)memberRef.Parent, memberRef)
+                    : null;
                 result = fieldDefinition ?? new MutableFieldReference(name, fieldType, declaringType);
             }
 
@@ -1546,33 +1474,21 @@ namespace LeXtudio.Metadata.Mutable
             return result;
         }
 
-        private MutableFieldDefinition ResolveFieldDefinitionReference(string name, MutableTypeReference declaringType)
+        // Fields of one type can share a name when their types differ, so the signature has to match as well.
+        private MutableFieldDefinition FindFieldDefinition(TypeDefinitionHandle declaringType, MemberReference reference)
         {
-            var typeDefinition = ResolveDeclaringTypeDefinition(declaringType);
-            if (typeDefinition == null)
-                return null;
-
-            foreach (var field in typeDefinition.Fields)
+            var name = _metadataReader.GetString(reference.Name);
+            var signature = _metadataReader.GetBlobBytes(reference.Signature);
+            foreach (var handle in _metadataReader.GetTypeDefinition(declaringType).GetFields())
             {
-                if (field.Name == name)
-                    return field;
+                var field = _metadataReader.GetFieldDefinition(handle);
+                if (_metadataReader.StringComparer.Equals(field.Name, name) &&
+                    _metadataReader.GetBlobBytes(field.Signature).AsSpan().SequenceEqual(signature) &&
+                    _fieldDefCache.TryGetValue(handle, out var definition))
+                    return definition;
             }
 
             return null;
-        }
-
-        private MutableTypeDefinition ResolveDeclaringTypeDefinition(MutableTypeReference declaringType)
-        {
-            if (declaringType == null)
-                return null;
-
-            if (declaringType is MutableTypeDefinition typeDefinition)
-                return typeDefinition;
-
-            if (declaringType is MutableGenericInstanceType genericInstance)
-                return ResolveDeclaringTypeDefinition(genericInstance.ElementType);
-
-            return _module?.GetType(declaringType.FullName);
         }
 
         private MutableInstruction GetInstructionAtOffset(MutableMethodBody body, int offset)
